@@ -1,0 +1,744 @@
+{
+ "version": 2,
+ "about": "Placement matrix for the lane field. World metres: x right, z away from the camera, ground y=0. Rows are hedgerows of one species at depth z, split into cells (cell = metres per tuft slot; cell j holds tufts[j % len]). Corridors are strips between rows; a walker stands at the corridor's z, just behind the row in front so that row overlaps its feet. Every element is an upright 2D card facing the camera (no turning, no distortion); a pinhole camera gives position, scale and depth order. Characters are charHeight tall (stand px = charHeight); plants use one global plantPxToM from native PSD px.",
+ "charHeight": 1.7,
+ "plantPxToM": 0.00046,
+ "spacing": 0.55,
+ "camera": {
+  "x": 0,
+  "z": 3,
+  "camH": 2.2,
+  "horizon": 0.36,
+  "focal": 1.0,
+  "note": "Default (lanes) camera. Pinhole, no yaw/pitch, lens shift puts the horizon at `horizon` x screen height; F = focal*H. Ground point (x,z) -> sx = W/2 + F*(x-camX)/d, sy = horizon*H + F*camH/d, d = z-camZ; whole cards scale by F/d per metre. camH 3 / camZ 3 replaces the earlier 6.4 m steep look-down (rows read as gaps rather than hedges)."
+ },
+ "presets": {
+  "about": "Each preset is absolute keyframes: `from` and `to` (any of x, z, camH, horizon; missing keys = camera), eased from->to->from over `period` s. `follow` tracks a walker instead. In the tour, each preset blends in from the previous one over `blend` s.",
+  "lanes": {
+   "from": {},
+   "to": {},
+   "period": 14
+  },
+  "lowTruck": {
+   "from": {
+    "x": -8,
+    "z": 6.4,
+    "camH": 0.9,
+    "horizon": 0.45
+   },
+   "to": {
+    "x": 8
+   },
+   "period": 36
+  },
+  "peek": {
+   "from": {
+    "x": 1.5,
+    "z": 6.6,
+    "camH": 0.5,
+    "horizon": 0.46
+   },
+   "to": {
+    "camH": 1.8,
+    "horizon": 0.44
+   },
+   "period": 18
+  },
+  "dollyThrough": {
+   "from": {
+    "x": -0.5,
+    "z": 2,
+    "camH": 1.4,
+    "horizon": 0.45
+   },
+   "to": {
+    "z": 17
+   },
+   "period": 44
+  },
+  "parallax": {
+   "from": {
+    "x": -5,
+    "z": 7.2,
+    "camH": 1.0,
+    "horizon": 0.47
+   },
+   "to": {
+    "x": 5
+   },
+   "period": 26
+  },
+  "follow": {
+   "walker": "freestyle-quack",
+   "behind": 3.2,
+   "camH": 1.5,
+   "horizon": 0.45,
+   "period": 24
+  },
+  "tour": [
+   "lanes",
+   "lowTruck",
+   "peek",
+   "dollyThrough",
+   "parallax",
+   "follow"
+  ],
+  "blend": 2.5
+ },
+ "rows": [
+  {
+   "i": 0,
+   "z": 26.0,
+   "species": "bellflower",
+   "source": "elite",
+   "cell": 0.1125,
+   "x": [
+    -30.4,
+    30.4
+   ],
+   "tufts": [
+    1000,
+    1001,
+    1002,
+    1003,
+    1004,
+    1005,
+    1006,
+    1007,
+    1008,
+    1009,
+    1010,
+    1011,
+    1012,
+    1013,
+    1014,
+    1015,
+    1016,
+    1017,
+    1018,
+    1019,
+    1020,
+    1021,
+    1022,
+    1023
+   ]
+  },
+  {
+   "i": 1,
+   "z": 24.0,
+   "species": "buttercup",
+   "source": "elite",
+   "cell": 0.45,
+   "x": [
+    -28.6,
+    28.6
+   ],
+   "tufts": [
+    2000,
+    2001,
+    2002,
+    2003,
+    2004,
+    2005,
+    2006,
+    2007,
+    2008,
+    2009,
+    2010,
+    2011,
+    2012,
+    2013,
+    2014,
+    2015,
+    2016,
+    2017,
+    2018,
+    2019,
+    2020,
+    2021,
+    2022,
+    2023
+   ]
+  },
+  {
+   "i": 2,
+   "z": 22.0,
+   "species": "garlic",
+   "source": "elite",
+   "cell": 0.45,
+   "x": [
+    -26.8,
+    26.8
+   ],
+   "tufts": [
+    3000,
+    3001,
+    3002,
+    3003,
+    3004,
+    3005,
+    3006,
+    3007,
+    3008,
+    3009,
+    3010,
+    3011,
+    3012,
+    3013,
+    3014,
+    3015,
+    3016,
+    3017,
+    3018,
+    3019,
+    3020,
+    3021,
+    3022,
+    3023
+   ]
+  },
+  {
+   "i": 3,
+   "z": 20.0,
+   "species": "dandelion",
+   "source": "elite",
+   "cell": 0.45,
+   "x": [
+    -25.0,
+    25.0
+   ],
+   "tufts": [
+    4000,
+    4001,
+    4002,
+    4003,
+    4004,
+    4005,
+    4006,
+    4007,
+    4008,
+    4009,
+    4010,
+    4011,
+    4012,
+    4013,
+    4014,
+    4015,
+    4016,
+    4017,
+    4018,
+    4019,
+    4020,
+    4021,
+    4022,
+    4023
+   ]
+  },
+  {
+   "i": 4,
+   "z": 18.0,
+   "species": "bellflower",
+   "source": "elite",
+   "cell": 0.1125,
+   "x": [
+    -23.2,
+    23.2
+   ],
+   "tufts": [
+    5000,
+    5001,
+    5002,
+    5003,
+    5004,
+    5005,
+    5006,
+    5007,
+    5008,
+    5009,
+    5010,
+    5011,
+    5012,
+    5013,
+    5014,
+    5015,
+    5016,
+    5017,
+    5018,
+    5019,
+    5020,
+    5021,
+    5022,
+    5023
+   ]
+  },
+  {
+   "i": 5,
+   "z": 16.0,
+   "species": "buttercup",
+   "source": "elite",
+   "cell": 0.45,
+   "x": [
+    -21.4,
+    21.4
+   ],
+   "tufts": [
+    6000,
+    6001,
+    6002,
+    6003,
+    6004,
+    6005,
+    6006,
+    6007,
+    6008,
+    6009,
+    6010,
+    6011,
+    6012,
+    6013,
+    6014,
+    6015,
+    6016,
+    6017,
+    6018,
+    6019,
+    6020,
+    6021,
+    6022,
+    6023
+   ]
+  },
+  {
+   "i": 6,
+   "z": 14.0,
+   "species": "garlic",
+   "source": "elite",
+   "cell": 0.22,
+   "x": [
+    -19.6,
+    19.6
+   ],
+   "tufts": [
+    7000,
+    7001,
+    7002,
+    7003,
+    7004,
+    7005,
+    7006,
+    7007,
+    7008,
+    7009,
+    7010,
+    7011,
+    7012,
+    7013,
+    7014,
+    7015,
+    7016,
+    7017,
+    7018,
+    7019,
+    7020,
+    7021,
+    7022,
+    7023
+   ],
+   "sub": [
+    -1.2,
+    -0.8,
+    -0.4,
+    0,
+    0.4
+   ]
+  },
+  {
+   "i": 7,
+   "z": 12.0,
+   "species": "dandelion",
+   "source": "elite",
+   "cell": 0.22,
+   "x": [
+    -17.8,
+    17.8
+   ],
+   "tufts": [
+    8000,
+    8001,
+    8002,
+    8003,
+    8004,
+    8005,
+    8006,
+    8007,
+    8008,
+    8009,
+    8010,
+    8011,
+    8012,
+    8013,
+    8014,
+    8015,
+    8016,
+    8017,
+    8018,
+    8019,
+    8020,
+    8021,
+    8022,
+    8023
+   ],
+   "sub": [
+    -1.2,
+    -0.8,
+    -0.4,
+    0,
+    0.4
+   ]
+  },
+  {
+   "i": 8,
+   "z": 10.0,
+   "species": "bellflower",
+   "source": "elite",
+   "cell": 0.055,
+   "x": [
+    -16.0,
+    16.0
+   ],
+   "tufts": [
+    9000,
+    9001,
+    9002,
+    9003,
+    9004,
+    9005,
+    9006,
+    9007,
+    9008,
+    9009,
+    9010,
+    9011,
+    9012,
+    9013,
+    9014,
+    9015,
+    9016,
+    9017,
+    9018,
+    9019,
+    9020,
+    9021,
+    9022,
+    9023
+   ],
+   "sub": [
+    -1.2,
+    -0.8,
+    -0.4,
+    0,
+    0.4
+   ]
+  },
+  {
+   "i": 9,
+   "z": 8.0,
+   "species": "buttercup",
+   "source": "elite",
+   "cell": 0.055,
+   "x": [
+    -14.2,
+    14.2
+   ],
+   "tufts": [
+    10000,
+    10001,
+    10002,
+    10003,
+    10004,
+    10005,
+    10006,
+    10007,
+    10008,
+    10009,
+    10010,
+    10011,
+    10012,
+    10013,
+    10014,
+    10015,
+    10016,
+    10017,
+    10018,
+    10019,
+    10020,
+    10021,
+    10022,
+    10023
+   ],
+   "sub": [
+    -1.2,
+    -0.8,
+    -0.4,
+    0,
+    0.4
+   ]
+  }
+ ],
+ "corridors": [
+  {
+   "i": 0,
+   "between": [
+    0,
+    1
+   ],
+   "z": 24.55,
+   "slot": 1.0,
+   "x": [
+    -29.1,
+    29.1
+   ],
+   "dir": -1
+  },
+  {
+   "i": 1,
+   "between": [
+    1,
+    2
+   ],
+   "z": 22.55,
+   "slot": 1.0,
+   "x": [
+    -27.3,
+    27.3
+   ],
+   "dir": 1
+  },
+  {
+   "i": 2,
+   "between": [
+    2,
+    3
+   ],
+   "z": 20.55,
+   "slot": 1.0,
+   "x": [
+    -25.5,
+    25.5
+   ],
+   "dir": -1
+  },
+  {
+   "i": 3,
+   "between": [
+    3,
+    4
+   ],
+   "z": 18.55,
+   "slot": 1.0,
+   "x": [
+    -23.7,
+    23.7
+   ],
+   "dir": 1
+  },
+  {
+   "i": 4,
+   "between": [
+    4,
+    5
+   ],
+   "z": 16.55,
+   "slot": 1.0,
+   "x": [
+    -21.9,
+    21.9
+   ],
+   "dir": -1
+  },
+  {
+   "i": 5,
+   "between": [
+    5,
+    6
+   ],
+   "z": 14.55,
+   "slot": 1.0,
+   "x": [
+    -20.1,
+    20.1
+   ],
+   "dir": 1
+  },
+  {
+   "i": 6,
+   "between": [
+    6,
+    7
+   ],
+   "z": 12.55,
+   "slot": 1.0,
+   "x": [
+    -18.3,
+    18.3
+   ],
+   "dir": -1
+  },
+  {
+   "i": 7,
+   "between": [
+    7,
+    8
+   ],
+   "z": 10.55,
+   "slot": 1.0,
+   "x": [
+    -16.5,
+    16.5
+   ],
+   "dir": 1
+  },
+  {
+   "i": 8,
+   "between": [
+    8,
+    9
+   ],
+   "z": 8.55,
+   "slot": 1.0,
+   "x": [
+    -14.7,
+    14.7
+   ],
+   "dir": -1
+  }
+ ],
+ "grid": {
+  "rowSpacing": 2.0,
+  "zNear": 8.0,
+  "note": "row i (0 = back) sits at z = zNear + rowSpacing*(n-1-i); corridor i is corridorOffset metres behind row i+1"
+ },
+ "corridorOffset": 0.55,
+ "lod": {
+  "stripMinD": 18,
+  "spriteMaxScale": 0.12,
+  "fadeNear": [
+   0.5,
+   1.6
+  ],
+  "note": "render cache only (atoms, assembly and scale untouched). Every tuft is baked once to one sprite (scale = min(spriteMaxScale, F*plantPxToM/dmin) where dmin is the closest the camera presets get to that row) and sways from its base. Rows also get a flattened strip (two sway phases) used whenever the row is farther than stripMinD from the camera. Cards closer than fadeNear[1] fade out, gone at fadeNear[0]. Backdrop rows are strips only.",
+  "clumpNote": "optional r.clump=K bakes K neighbouring tufts into one sprite; tested 03 Dec, it halves draws but was slower on the Tab S7 (fill-rate bound), so it is off."
+ },
+ "backdrop": [
+  {
+   "i": 10,
+   "z": 30,
+   "species": "garlic",
+   "source": "elite",
+   "cell": 0.7,
+   "tufts": [
+    9000,
+    9001,
+    9002,
+    9003,
+    9004,
+    9005,
+    9006,
+    9007,
+    9008,
+    9009,
+    9010,
+    9011
+   ]
+  },
+  {
+   "i": 11,
+   "z": 36,
+   "species": "bellflower",
+   "source": "elite",
+   "cell": 0.2,
+   "tufts": [
+    9100,
+    9101,
+    9102,
+    9103,
+    9104,
+    9105,
+    9106,
+    9107,
+    9108,
+    9109,
+    9110,
+    9111
+   ]
+  },
+  {
+   "i": 12,
+   "z": 44,
+   "species": "buttercup",
+   "source": "elite",
+   "cell": 1.0,
+   "tufts": [
+    9200,
+    9201,
+    9202,
+    9203,
+    9204,
+    9205,
+    9206,
+    9207,
+    9208,
+    9209,
+    9210,
+    9211
+   ]
+  }
+ ],
+ "haze": {
+  "color": "#e4e8c8",
+  "start": 14,
+  "dist": 55,
+  "max": 0.5,
+  "note": "light haze by depth (as atmosphere.html fog): alpha = clamp((z-start)/dist, 0, max), baked into LOD1 sprites and LOD2 strips"
+ },
+ "subRows": {
+  "dz": [
+   -0.35,
+   0,
+   0.35
+  ],
+  "note": "cells alternate between 3 staggered sub-rows inside each row's depth band (hedgerow thickness)"
+ },
+ "wind": {
+  "default": 0.25,
+  "dirX": 1,
+  "dirZ": 0.35,
+  "speed": 2.2,
+  "wavelength": 9,
+  "swayGain": 0.09,
+  "lean": 0.07,
+  "tour": {
+   "period": 60,
+   "calm": 0.12,
+   "peak": 0.9,
+   "stormPeak": 1.9,
+   "stormCalm": 0.35
+  },
+  "note": "wind 0..1 (slider, ?wind=, LANES.setWind). A gust front travels across the field along (dirX, dirZ): phase = 2pi*(speed*t - (x*dirX + z*dirZ)/wavelength), so rows ripple in sequence. Sprites (LOD1) rotate from their base by sway + swayGain*w*gust, plus a lean of lean*w^2 downwind; strips (LOD2) shear by the same lean and crossfade faster. In tour mode the wind is scripted: calm, a gust building to peak, then settling (period s), until the slider is touched.",
+  "storm": {
+   "max": 2,
+   "turbulence": 0.35,
+   "flutter": 0.18,
+   "speedGain": 1.2,
+   "note": "wind 1..2 = storm: fast turbulent gusts on top of the travelling front, faster/bigger sway, fluttering lean. ?storm=1 scripts the tour wind calm->storm peak (stormPeak)."
+  }
+ },
+ "nearDensity": "rows 6-9: cell 0.22 m and 5 sub-rows spread over [-1.2, +0.4] m of the row's depth band (hedgerow thickness), so near the camera the ground between rows is filled. Plants keep native scale; only spacing and depth placement change.",
+ "charHeightNote": "1.7 m is the AVERAGE character. Each character's own height = 1.7 x canon, canon from ImprovPose CANON_PX (Pedro's roster line-up on improvrun.com, top of hair to feet, median of 11 views; showcase/index.live.html): heightM in cast.json. Never equalize heights.",
+ "bellflowerDensityNote": "Bellflower (purple) rows at 4x density (cell /4), Pedro 03 Dec. Atoms untouched, only tuft spacing.",
+ "nearDaisyDensityNote": "Nearest row (9, buttercup / malmequer) at 4x density (cell 0.22 -> 0.055), Pedro 03 Dec.",
+ "sink": {
+  "max": 0.25,
+  "note": "Pedro 03 Dec: vary tuft height by sinking each tuft into the ground (seeded per cell, 0..max of its height, skewed small), never by scaling. ?sink= overrides. Sprites crop the buried part; strips clip at the ground line."
+ }
+}

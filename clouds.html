@@ -1,0 +1,225 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ImprovPlant clouds</title>
+<style>body{margin:0;background:#9cc4dd;font:12px system-ui;color:#123}#g{display:flex;flex-wrap:wrap;gap:6px;padding:6px}canvas{background:linear-gradient(#7fb0d6,#d9ecf5);max-width:300px;height:auto}</style>
+<div id="msg">…</div><div id="g"></div>
+<script>
+'use strict';
+// Cloud library generator, after KumoWorks (Dwango/OpenToonz, github.com/opentoonz/kumoworks, sources/cloud.cpp): puff-of-puffs
+// balls combined with max, noise only near the edge, a flat base cut, then KumoWorks' tone ramp (#7989A3 > #D3D8E1 > white) with a
+// teal underside bounce. 2D: each ball is a dome in a height field; normals and a heightfield shadow march toward the sun give each
+// lobe its own terminator and the crease where it overlaps the lobe behind. Painters' rules: blue-violet shadows (never grey),
+// hard lit tops, soft frayed bases and lee edges, thin silver rim. Types follow the WMO genera (humilis/mediocris, congestus,
+// incus, stratocumulus, altocumulus, cirrocumulus, stratus, lenticular, fractus, cirrus fibratus/uncinus).
+// usage: clouds.html?n=1000&seed=1&rx=http://127.0.0.1:8813   (posts PNGs + index.json to tools/take_receiver.py)
+//        clouds.html?n=24 (preview only)
+const Q = new URLSearchParams(location.search), N = +Q.get('n') || 24, SEED0 = +Q.get('seed') || 1, RX = Q.get('rx');
+function rng(s) { return () => { s |= 0; s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+// tileable value-noise fbm, 256x256
+const NS = 256, NOISE = (() => {
+  const R = rng(99), base = [8, 16, 32, 64].map(g => { const a = new Float32Array(g * g); for (let i = 0; i < a.length; i++) a[i] = R(); return { g, a }; });
+  const out = new Float32Array(NS * NS), sm = t => t * t * (3 - 2 * t);
+  for (let y = 0; y < NS; y++) for (let x = 0; x < NS; x++) {
+    let v = 0, amp = .5, tot = 0;
+    for (const { g, a } of base) { const fx = x / NS * g, fy = y / NS * g, x0 = Math.floor(fx), y0 = Math.floor(fy), tx = sm(fx - x0), ty = sm(fy - y0);
+      const A = (i, j) => a[((j % g + g) % g) * g + ((i % g + g) % g)];
+      v += amp * ((A(x0, y0) * (1 - tx) + A(x0 + 1, y0) * tx) * (1 - ty) + (A(x0, y0 + 1) * (1 - tx) + A(x0 + 1, y0 + 1) * tx) * ty); tot += amp; amp *= .55; }
+    out[y * NS + x] = v / tot;
+  }
+  return out;
+})();
+const noise = (x, y) => { x = ((x % NS) + NS) % NS; y = ((y % NS) + NS) % NS; const x0 = x | 0, y0 = y | 0, tx = x - x0, ty = y - y0, x1 = (x0 + 1) % NS, y1 = (y0 + 1) % NS;
+  return (NOISE[y0 * NS + x0] * (1 - tx) + NOISE[y0 * NS + x1] * tx) * (1 - ty) + (NOISE[y1 * NS + x0] * (1 - tx) + NOISE[y1 * NS + x1] * tx) * ty; };
+
+// ---------- shapes: puff-of-puffs (KumoWorks arrangeMetaballs) ----------
+// A cloud is a set of balls {x, y, r, ry, z, soft}. Balls are combined with max (not sum): each lobe keeps its own dome, and
+// where two lobes meet there is a crease, which is what sells the volume. Children sit on the upper rim of their parent.
+// Painters' rules (see the header): big-medium-small rhythm, flat base at one level, hard tops, soft frayed base and lee side.
+function grow(list, R, gens, ratio, per, upBias = 1.3) {
+  let cur = list; const all = [...list];
+  for (let g = 0; g < gens; g++) { const next = [];
+    for (const p of cur) { const n = per[0] + Math.floor(R() * (per[1] - per[0] + 1)), pry = (p.ry || p.r) / p.r;
+      for (let k = 0; k < n; k++) { const a = -Math.PI / 2 + (R() - .5) * Math.PI * Math.min(1.75, upBias * 1.15), r = p.r * ratio * (.7 + R() * .6) * (g ? .85 : 1);
+        next.push({ x: p.x + Math.cos(a) * (p.r - r * .62), y: p.y + Math.sin(a) * (p.r * pry - r * .62), r, ry: r * Math.min(1, pry * 1.1), z: p.z + (R() - .35) * r * .6, soft: p.soft || 0 }); } }
+    all.push(...next); cur = next; }
+  return all;
+}
+const J = (R, a, b) => a + R() * (b - a);
+// each returns { balls, base (y of the flat base or null), nAmp (edge noise), warp, con (contrast), dark, fray, smooth, sub, thin }
+const TYPES = {
+  cumulus(R) {   // humilis (wide, shallow) or mediocris (two tiers)
+    const med = R() < .55, W = J(R, 260, 480), base = 0, n = 3 + Math.floor(R() * 4), balls = [];
+    for (let i = 0; i < n; i++) { const u = n > 1 ? i / (n - 1) : .5, mid = 1 - Math.abs(u - .5) * 2, r = W * J(R, .1, .15) * (.6 + .7 * mid);
+      balls.push({ x: (u - .5) * W * .8 + J(R, -10, 10), y: base - r * .55, r, ry: r * .85, z: J(R, 0, r * .3) }); }
+    if (med) { const m = 1 + Math.floor(R() * 3); for (let i = 0; i < m; i++) { const r = W * J(R, .12, .17); balls.push({ x: J(R, -.2, .2) * W, y: base - W * .2 - r * .4, r, ry: r * .9, z: J(R, 0, r * .3) }); } }
+    return { balls: grow(balls, R, 3, .48, [3, 5]), base, nAmp: 7, warp: 5, con: 1, sub: med ? 'mediocris' : 'humilis' };
+  },
+  congestus(R) {   // tiered tower, shrinking upward, broad dark base
+    const W = J(R, 240, 380), base = 0, tiers = 4 + Math.floor(R() * 4), balls = []; let y = base, cx = 0, lean = J(R, -.15, .15);
+    for (let t = 0; t < tiers; t++) { const k = t / tiers, r = W * (.22 - .1 * k) * J(R, .85, 1.15), m = t === 0 ? 3 : 1 + Math.floor(R() * 2);
+      for (let i = 0; i < m; i++) balls.push({ x: cx + (m > 1 ? (i / (m - 1) - .5) * W * (t === 0 ? .55 : .22) : J(R, -.06, .06) * W), y: y - r * .6, r, ry: r * .92, z: J(R, 0, r * .3) });
+      y -= r * J(R, .9, 1.2); cx += lean * r; }
+    return { balls: grow(balls, R, 3, .5, [3, 4]), base, nAmp: 6, warp: 5, con: 1.05, dark: .15, sub: 'congestus' };
+  },
+  cumulonimbus(R) {   // incus: tower + flat anvil sheared downwind, fibrous; overshooting dome
+    const W = J(R, 300, 420), base = 0, balls = []; let y = base; const tiers = 6, side = R() < .5 ? -1 : 1;
+    for (let t = 0; t < tiers; t++) { const r = W * (.2 - .05 * t / tiers) * J(R, .9, 1.1), m = t < 2 ? 3 : 2;
+      for (let i = 0; i < m; i++) balls.push({ x: (i / (m - 1) - .5) * W * (t < 2 ? .5 : .2), y: y - r * .6, r, ry: r * .92, z: J(R, 0, r * .3) }); y -= r * .95; }
+    const tower = grow(balls, R, 3, .5, [2, 4]), top = y, aw = W * J(R, 1.4, 2);
+    for (let i = 0; i < 18; i++) { const u = i / 17, r = W * J(R, .13, .2) * (1 - .35 * u); tower.push({ x: side * (u - .15) * aw, y: top + r * .15 + u * 14 + J(R, -6, 6), r, ry: r * .42, z: J(R, 0, 10), soft: .5 }); }
+    const od = W * .12; tower.push({ x: J(R, -.1, .1) * W, y: top - od * .3, r: od, ry: od * .8, z: 20 });
+    return { balls: tower, base, nAmp: 7, warp: 6, con: 1.1, dark: .35, sub: 'incus' };
+  },
+  stratocumulus(R) {   // long lumpy band of merged rolls, gaps, low contrast
+    const W = J(R, 520, 760), base = 0, n = 9 + Math.floor(R() * 7), balls = [];
+    for (let i = 0; i < n; i++) { if (R() < .12) continue; const r = W * J(R, .07, .11); balls.push({ x: (i / (n - 1) - .5) * W * .9, y: base - r * .35 + J(R, -6, 6), r, ry: r * .5, z: J(R, 0, r * .4) }); }
+    return { balls: grow(balls, R, 1, .55, [2, 3], .7), base, nAmp: 8, warp: 7, con: .7, sub: 'stratocumulus' };
+  },
+  altocumulus(R) {   // field of small cells in rows, each lit on one side
+    const cols = 8 + Math.floor(R() * 7), rows = 3 + Math.floor(R() * 3), cw = J(R, 30, 42), balls = [];
+    for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) { const ex = (i + .5) / cols * 2 - 1, ey = (j + .5) / rows * 2 - 1, env = 1 - (ex * ex * .8 + ey * ey * .6);
+      if (env < .05 || R() < .15) continue; const r = cw * (.35 + .4 * env) * J(R, .8, 1.15);
+      balls.push({ x: i * cw + (j % 2) * cw * .5 + J(R, -5, 5), y: j * cw * .7 + J(R, -4, 4), r, ry: r * .7, z: J(R, 0, 4) }); }
+    return { balls: grow(balls, R, 1, .5, [1, 3], .8), base: null, nAmp: 4, warp: 5, con: .9, sub: 'altocumulus' };
+  },
+  cirrocumulus(R) {   // tiny grains in rippled rows
+    const cols = 18 + Math.floor(R() * 10), rows = 4 + Math.floor(R() * 4), cw = J(R, 13, 17), balls = [], ph = R() * 6;
+    for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) { const ex = (i + .5) / cols * 2 - 1, ey = (j + .5) / rows * 2 - 1, env = 1 - (ex * ex + ey * ey * .7);
+      if (env < .05 || R() < .25) continue; const r = cw * (.3 + .3 * env) * J(R, .7, 1.2);
+      balls.push({ x: i * cw + J(R, -2, 2), y: j * cw * .8 + Math.sin(i * .5 + ph) * 4, r, ry: r * .75, z: 0 }); }
+    return { balls, base: null, nAmp: 2, warp: 3, con: .55, sub: 'cirrocumulus' };
+  },
+  stratus(R) {   // wide soft sheet, low contrast, frayed everywhere
+    const W = J(R, 600, 800), n = 6 + Math.floor(R() * 4), balls = [];
+    for (let i = 0; i < n; i++) { const r = W * J(R, .1, .17); balls.push({ x: (i / (n - 1) - .5) * W * .8, y: J(R, -8, 8), r, ry: r * .28, z: J(R, 0, 6), soft: .8 }); }
+    return { balls, base: null, nAmp: 10, warp: 10, con: .45, dark: .1, sub: 'stratus' };
+  },
+  lenticular(R) {   // stacked smooth lens plates, hard clean edges
+    const W = J(R, 360, 560), n = 1 + Math.floor(R() * 4), balls = []; let y = 0;
+    for (let i = 0; i < n; i++) { const r = W * (.5 - .08 * i) * J(R, .9, 1.05), ry = r * J(R, .13, .2); balls.push({ x: J(R, -.04, .04) * W, y, r, ry, z: 0 }); y -= ry * J(R, 1.2, 1.7); }
+    return { balls, base: null, nAmp: 0, warp: 1.5, con: .9, smooth: true, sub: 'lenticular' };
+  },
+  wisp(R) {   // fractus: torn ragged fragments, no base
+    const n = 2 + Math.floor(R() * 5), balls = [];
+    for (let i = 0; i < n; i++) { const r = J(R, 18, 42); balls.push({ x: i * J(R, 28, 50), y: J(R, -14, 14), r, ry: r * .6, z: J(R, 0, 8), soft: .5 }); }
+    return { balls: grow(balls, R, 1, .5, [2, 4]), base: null, nAmp: 14, warp: 9, con: .8, fray: 1, sub: 'fractus' };
+  },
+  cirrus(R) {   // fibratus or uncinus (hooked): strokes, not balls
+    return { thin: true, uncinus: R() < .45, sub: 'cirrus' };
+  },
+};
+const MIX = [['cumulus', 260], ['congestus', 100], ['cumulonimbus', 50], ['stratocumulus', 130], ['altocumulus', 110], ['cirrus', 110], ['cirrocumulus', 60], ['stratus', 50], ['lenticular', 50], ['wisp', 80]];
+const LIGHTS = ['left', 'right', 'top', 'back'];
+// palette: KumoWorks tone map (#7989A3 > #D3D8E1 > white) pushed blue-violet in the shadow; teal bounce on the underside
+const HX = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+const PAL = { lit: HX('#ffffff'), mid: HX('#d6dcea'), shadow: HX('#8790bd'), amb: HX('#a9c4ea'), bounce: HX('#c0d5d3'), rim: HX('#ffffff') };
+const PALD = { lit: HX('#e9ecf2'), mid: HX('#a3abc0'), shadow: HX('#565c7c'), amb: HX('#7686a8'), bounce: HX('#8a9a9c'), rim: HX('#f4f6fa') };
+const SUN = { left: [-.72, -.5, .48], right: [.72, -.5, .48], top: [.12, -.86, .5], back: [0, -.3, -.95] };
+const sst = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+function renderCirrus(S, R, light) {
+  const W = Math.round(J(R, 420, 640)), H = Math.round(J(R, 140, 220)), pad = 12, w = W + 2 * pad, h = H + 2 * pad, D = new Float32Array(w * h);
+  const ang = J(R, -.25, .25), strands = 3 + Math.floor(R() * 6), ox = R() * NS, oy = R() * NS, ca = Math.cos(ang), sa = Math.sin(ang);
+  for (let s = 0; s < strands; s++) {
+    const y0 = J(R, .25, .85) * H, len = J(R, .5, 1) * W, x0 = J(R, 0, W - len), bend = J(R, -.5, .5) * H * .4, wid = J(R, 3, 9);
+    const steps = Math.ceil(len / 2);
+    for (let k = 0; k <= steps; k++) { const u = k / steps; let x = x0 + u * len, y = y0 + bend * u * u - (S.uncinus ? Math.pow(u, 6) * H * .45 : 0);
+      const head = S.uncinus ? .35 + 1.3 * Math.pow(u, 3) : .5 + .5 * Math.sin(Math.PI * u), r = wid * head, a = (S.uncinus ? .25 + .75 * u : .8) * .5;
+      const X = pad + W / 2 + (x - W / 2) * ca - (y - H / 2) * sa, Y = pad + H / 2 + (x - W / 2) * sa + (y - H / 2) * ca;
+      for (let yy = Math.max(0, Y - r * 2.5 | 0); yy < Math.min(h, Y + r * 2.5); yy++) for (let xx = Math.max(0, X - r * 2.5 | 0); xx < Math.min(w, X + r * 2.5); xx++) {
+        const d2 = ((xx - X) ** 2 + (yy - Y) ** 2) / (r * r); if (d2 < 6) D[yy * w + xx] += a * Math.exp(-d2) * .25; } } }
+  const out = new ImageData(w, h), o = out.data, back = light === 'back';
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = y * w + x; let d = D[i]; if (d < .01) continue;
+    const u = x * ca + y * sa, v = -x * sa + y * ca, st = noise(ox + u * .02, oy + v * .9);   // streaks along the wind
+    d *= .45 + 1.1 * st; const al = Math.min(1, d * 1.3); if (al < .01) continue;
+    const t = back ? .55 + .45 * (1 - al) : .78 + .22 * st;
+    for (let c = 0; c < 3; c++) o[i * 4 + c] = PAL.mid[c] + (PAL.lit[c] - PAL.mid[c]) * t;
+    o[i * 4 + 3] = 255 * al * .85; }
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h; cv.getContext('2d').putImageData(out, 0, 0);
+  return { cv, w, h, base: null };
+}
+
+function render(type, seed, light) {
+  const R = rng(seed), S = TYPES[type](R);
+  if (S.thin) { const r = renderCirrus(S, R, light); return { cv: r.cv, meta: { type, sub: S.sub, seed, light, w: r.w, h: r.h, base: null } }; }
+  // frame: bbox of all balls, padded for the edge noise
+  const pad = 16 + Math.ceil(S.nAmp + S.warp); let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  for (const b of S.balls) { b.ry = b.ry || b.r; x0 = Math.min(x0, b.x - b.r); x1 = Math.max(x1, b.x + b.r); y0 = Math.min(y0, b.y - b.ry); y1 = Math.max(y1, b.y + b.ry); }
+  if (S.base != null) y1 = Math.min(y1, S.base + 4);
+  for (const b of S.balls) { b.x += pad - x0; b.y += pad - y0; } const base = S.base != null ? S.base + pad - y0 : null;
+  const w = Math.ceil(x1 - x0 + 2 * pad), h = Math.ceil(y1 - y0 + 2 * pad), N = w * h;
+  // 1. height field (max of ball domes) + inside distance (approx SDF) + softness
+  const Hf = new Float32Array(N), E = new Float32Array(N).fill(-1e3), Sf = new Float32Array(N);
+  for (const b of S.balls) { const xa = Math.max(0, b.x - b.r - 2 | 0), xb = Math.min(w - 1, b.x + b.r + 2 | 0), ya = Math.max(0, b.y - b.ry - 2 | 0), yb = Math.min(h - 1, b.y + b.ry + 2 | 0), m = Math.min(b.r, b.ry);
+    for (let y = ya; y <= yb; y++) for (let x = xa; x <= xb; x++) { const u = (x - b.x) / b.r, v = (y - b.y) / b.ry, q = u * u + v * v, i = y * w + x, e = m * (1 - Math.sqrt(q));
+      if (e > E[i]) E[i] = e;
+      if (q < 1) { const hz = b.z + m * Math.sqrt(1 - q) * 1.25; if (hz > Hf[i]) { Hf[i] = hz; Sf[i] = b.soft || 0; } } } }
+  // 2. domain warp + edge noise (noise bites at the rim, the core stays solid) + flat base
+  const ox = R() * NS, oy = R() * NS, Hw = new Float32Array(N), Ew = new Float32Array(N), Sw = new Float32Array(N);
+  const bil = (A, fx, fy) => { fx = Math.max(0, Math.min(w - 1.001, fx)); fy = Math.max(0, Math.min(h - 1.001, fy)); const ix = fx | 0, iy = fy | 0, tx = fx - ix, ty = fy - iy, q = iy * w + ix;
+    return (A[q] * (1 - tx) + A[q + 1] * tx) * (1 - ty) + (A[q + w] * (1 - tx) + A[q + w + 1] * tx) * ty; };
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = y * w + x;
+    const wx = (noise(ox + x * .05, oy + y * .05) - .5) * 2 * S.warp, wy = (noise(ox + 91 + x * .05, oy + 37 + y * .05) - .5) * 2 * S.warp;
+    let e = bil(E, x + wx, y + wy), hz = bil(Hf, x + wx, y + wy); const sf = bil(Sf, x + wx, y + wy);
+    if (S.nAmp) { const nb = (noise(ox * 2 + x * .11, oy * 2 + y * .11) - .5) + .5 * (noise(ox + x * .27, oy + y * .27) - .5); e += nb * S.nAmp * (1 + sf * 1.5) * (1 - sst(0, 22, e)); }
+    if (base != null) { const bw = base + (noise(ox + x * .03, oy) - .5) * 10, cut = (bw - y) * .9; if (cut < e) e = cut; }
+    Ew[i] = e; Hw[i] = hz; Sw[i] = sf; }
+  // smooth the heights a touch (normals without pixel steps)
+  const box = (A, r) => { const B = new Float32Array(N), C = new Float32Array(N);
+    for (let y = 0; y < h; y++) { let acc = 0; for (let x = -r; x < w + r; x++) { if (x + r < w) acc += A[y * w + Math.min(w - 1, x + r)]; if (x - r - 1 >= 0) acc -= A[y * w + x - r - 1]; if (x >= 0 && x < w) B[y * w + x] = acc / (2 * r + 1); } }
+    for (let x = 0; x < w; x++) { let acc = 0; for (let y = -r; y < h + r; y++) { if (y + r < h) acc += B[Math.min(h - 1, y + r) * w + x]; if (y - r - 1 >= 0) acc -= B[(y - r - 1) * w + x]; if (y >= 0 && y < h) C[y * w + x] = acc / (2 * r + 1); } }
+    return C; };
+  const Hs = box(Hw, S.smooth ? 3 : 1), Tk = box(box(Hw, 6), 6);   // Tk: smooth thickness for backlight
+  // 3. shade: lobe normals, heightfield self-shadow toward the sun (lobes shade the lobes behind them), KumoWorks ramp,
+  //    sky ambient on up-facing shadow, teal bounce under the base, thin silver rim on the sun side
+  const Lv = SUN[light], back = light === 'back', l2 = Math.hypot(Lv[0], Lv[1]), ldx = Lv[0] / l2, ldy = Lv[1] / l2, rise = Lv[2] / l2;
+  const dk = S.dark || 0, P = {}; for (const k in PAL) P[k] = PAL[k].map((v, c) => v + (PALD[k][c] - v) * dk);
+  const out = new ImageData(w, h), o = out.data, con = S.con, yTop = pad, ySpan = h - 2 * pad;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) { const i = y * w + x, e = Ew[i];
+    if (e < -30) continue;
+    // edges: hard on the lit top, soft on the base and the lee side, very soft for anvils/stratus (soft balls)
+    const gx = Ew[i + 1] - Ew[i - 1], gy = Ew[i + w] - Ew[i - w], gl = Math.hypot(gx, gy) || 1, outx = -gx / gl, outy = -gy / gl;
+    const low = sst(.55, 1, (y - yTop) / ySpan), lee = Math.max(0, -(outx * ldx + outy * ldy)), sf = Sw[i];
+    const ew = 1.2 + low * 12 + (back ? 0 : lee * 5) + sf * 18 + (S.fray || 0) * 8;
+    const al = sst(-ew * .3, ew, e); if (al < .004) continue;
+    const nx0 = -(Hs[i + 1] - Hs[i - 1]) * .5, ny0 = -(Hs[i + w] - Hs[i - w]) * .5, nl = Math.hypot(nx0, ny0, 1), nx = nx0 / nl, ny = ny0 / nl, nz = 1 / nl;
+    // heightfield shadow: march toward the sun; anything standing above the ray occludes
+    let occ = 0; const h0 = Hs[i], j0 = ((x * 7 + y * 13) % 8) / 8;
+    if (!back) for (let k = 1; k <= 14; k++) { const t = (k - j0) * 4, fx = x + ldx * t, fy = y + ldy * t; if (fx < 1 || fy < 1 || fx >= w - 2 || fy >= h - 2) break;
+      const d = bil(Hs, fx, fy) - (h0 + rise * t); if (d > 0) occ += d; }
+    const sh = Math.exp(-occ * .011);
+    let lit;
+    if (back) { const thin = Math.exp(-Tk[i] * .03); lit = .28 + .8 * thin + .12 * Math.max(0, -ny); }
+    else { const ndl = nx * Lv[0] + ny * Lv[1] + nz * Lv[2], wrap = ndl * .5 + .5; lit = sst(.36, .66, wrap) * (.2 + .8 * sh); }
+    if (base != null) lit *= 1 - .5 * sst(base - Math.min(60, ySpan * .3), base, y);   // the flat base sits in shadow
+    lit = Math.min(1, Math.max(0, .62 + (lit - .62) * con));
+    const cel = sst(.3, .38, lit) * .5 + sst(.72, .8, lit) * .5; lit = lit * .7 + cel * .3;   // a hint of cel banding, edges kept soft
+    const col = [0, 0, 0], up = Math.max(0, -ny), down = Math.max(0, ny) * low;
+    for (let c = 0; c < 3; c++) {
+      let v = lit < .5 ? P.shadow[c] + (P.mid[c] - P.shadow[c]) * lit * 2 : P.mid[c] + (P.lit[c] - P.mid[c]) * (lit - .5) * 2;
+      v += (P.amb[c] - v) * (1 - lit) * (.15 + .35 * up);
+      v += (P.bounce[c] - v) * (1 - lit) * .45 * Math.max(down, low * .5);
+      col[c] = v; }
+    // rim: thin band right at the silhouette on the sun side (backlit: the whole fringe glows)
+    const fringe = 1 - sst(0, back ? 10 : 3.5, e), rim = back ? fringe * (.6 + .4 * Math.max(0, outx * ldx + outy * ldy + .3)) : fringe * Math.max(0, outx * ldx + outy * ldy) * .7;
+    for (let c = 0; c < 3; c++) o[i * 4 + c] = Math.min(255, col[c] + (P.rim[c] - col[c]) * rim);
+    o[i * 4 + 3] = 255 * al; }
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h; cv.getContext('2d').putImageData(out, 0, 0);
+  return { cv, meta: { type, sub: S.sub, seed, light, w, h, base: base != null ? Math.round(base) : null } };
+}
+
+(async () => {
+  const msg = document.getElementById('msg'), grid = document.getElementById('g'), R = rng(SEED0), index = [];
+  const pickType = () => { const tot = MIX.reduce((a, m) => a + m[1], 0); let r = R() * tot; for (const [t, wt] of MIX) if ((r -= wt) < 0) return t; return 'cumulus'; };
+  const t0 = performance.now();
+  for (let i = 0; i < N; i++) {
+    const type = Q.get('type') || pickType(), light = LIGHTS[i % 4], seed = (SEED0 * 100003 + i * 7919) | 0, { cv, meta } = render(type, seed, light);
+    const file = `cloud-${String(i).padStart(4, '0')}-${type}-${light}.png`; meta.file = file; index.push(meta);
+    if (RX) { const blob = await new Promise(r => cv.toBlob(r, 'image/png')); await fetch(`${RX}/put?file=${file}`, { method: 'POST', body: blob }); if (i < 60) grid.appendChild(cv); }
+    else grid.appendChild(cv);
+    if (i % 10 === 0) { msg.textContent = `${i + 1}/${N} · ${((performance.now() - t0) / 1000).toFixed(0)} s`; await new Promise(r => setTimeout(r, 0)); }
+  }
+  if (RX) await fetch(`${RX}/put?file=index.json`, { method: 'POST', body: JSON.stringify({ made: new Date().toISOString(), by: 'Claude (S7 improvPlant Experiments), clouds.html', seed: SEED0, n: N, clouds: index }) });
+  msg.textContent = `done ${N} in ${((performance.now() - t0) / 1000).toFixed(0)} s`; document.title = 'DONE';
+})();
+</script>

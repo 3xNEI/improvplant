@@ -1,0 +1,110 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no"><title>ImprovPlant pollination</title>
+<style>html,body{margin:0;height:100%;background:#171a14;overflow:hidden;touch-action:none;color:#e8e8dc;font-family:system-ui}
+canvas{display:block;width:100vw;height:100vh}</style></head>
+<body><canvas id="cv"></canvas>
+<script src="catalog.js"></script><script src="spec/tufts.js"></script><script src="tuft.js"></script>
+<script>
+'use strict';
+// One pollination round (ImprovPose method): grow N genomes per species x family, autoQC them (with planted faults),
+// queue per species x family = 3 best + 2 most different, show the survivors. window.ROUND holds the full result (qc.json).
+const Q = new URLSearchParams(location.search), cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const SPEC = TUFT.SPEC, N = +(Q.get('n') || 24), RUN = Q.get('run') || ('r' + (Date.now() % 1e6));
+let W, H, DPR; function resize() { DPR = Math.min(devicePixelRatio || 1, 2); W = cv.width = innerWidth * DPR; H = cv.height = innerHeight * DPR; } resize();
+const FAULTS = ['float', 'levelSkip', 'crossSpecies', 'resized', 'sizeKey'];
+const CHECK_OF = { float: 'float', levelSkip: 'levelSkip', crossSpecies: 'crossSpecies', resized: 'resized', sizeKey: 'whitelist' };
+
+function qc(t) {
+  const g = t.g, fails = [], flags = [], wl = new Set(SPEC.whitelist), qs = SPEC.qc, ex = (SPEC.exemplars[g.species] || {}).headDiameter;
+  // rule 2: no size parameter may exist in a genome
+  if (g.overrideKeys.some(k => !wl.has(k)) || Object.keys(g).some(k => /size|height|scale/i.test(k))) fails.push('whitelist');
+  let skip = 0, cross = 0, resized = 0, float = 0;
+  for (const u of t.units) {
+    if (u.b[3] < -60) float++;                                  // a unit that never reaches the ground anchor
+    for (const o of u.ops) {
+      if (!o.part) continue;
+      if (o.skip || ((o.part.role === 'petal' || o.part.role === 'disc') && o.host !== 'flower')) skip++;   // rule 3
+      if (o.part.species !== g.species) cross++;                                                           // rule 1
+      if (Math.abs(Math.abs(o.m.a * o.m.d - o.m.b * o.m.c) - 1) > .01) resized++;                          // rule 2
+    }
+  }
+  if (float) fails.push('float'); if (skip) fails.push('levelSkip'); if (cross) fails.push('crossSpecies'); if (resized) fails.push('resized');
+  const [x0, y0, x1, y1] = t.b, w = x1 - x0, h = y1 - y0, mpx = w * h / 1e6, c = t.counts;
+  if (ex) for (const hd of t.synthHeads) if (!hd.side && (hd.d < ex[0] || hd.d > ex[1])) { flags.push('headDiameter'); break; }
+  // coverage: summed drawn area of all parts over the tuft's bounding box (>1.1 = parts piling up on each other)
+  let area = 0; for (const u of t.units) for (const o of u.ops) area += o.part ? o.w * o.h * o.part.fill : (o.stem ? o.w * 30 * o.stem.length : 0);
+  const cover = area / Math.max(1, w * h);
+  if (cover > (qs.coverMax || 1.1) || c.ops / Math.max(.05, mpx) > qs.clutterOpsPerMpx) flags.push('clutter');
+  if (h < 350 || (c.heads === 0 && c.leaves < 3 && g.level === 'branch')) flags.push('sparse');
+  if (w / h < qs.aspectRange[0] || w / h > qs.aspectRange[1]) flags.push('aspect');
+  if (g.level === 'branch' && (g.flowers.length || g.petals.length) && c.heads === 0) flags.push('noHeads');
+  const score = Math.max(0, 100 - 40 * fails.length - 10 * flags.length);
+  return { score, verdict: fails.length ? 'fail' : flags.length ? 'flag' : 'pass', fails, flags, metrics: { w: Math.round(w), h: Math.round(h), ...c },
+    features: [g.groups * g.perGroup, c.heads, c.leaves, w / h, g.fork, c.units], cover: +cover.toFixed(2) };
+}
+function round() {
+  const out = { run: RUN, n: N, spec: SPEC.version, attempts: {}, queue: {}, planted: {}, caught: {}, summary: {} }, pool = {};
+  for (const sp of TUFT.SPECIES) for (const fam of Object.keys(SPEC.families)) {
+    const key = sp + '/' + fam; pool[key] = [];
+    for (let k = 0; k < N; k++) {
+      const G = TUFT.familyGenome(RUN, sp, fam, k), R = (G.seed % 1000) / 1000;
+      const fault = R < SPEC.qc.plantedFaultRate ? FAULTS[G.seed % FAULTS.length] : null;
+      const opt = { species: sp, family: fam, override: Object.assign({}, G.override, fault === 'sizeKey' ? { leafSize: 1.5 } : {}), fault };
+      const t = TUFT.build(G.seed, opt), r = qc(t), id = `${sp}-${fam}-${k}`;
+      r.family = fam; r.species = sp; r.seed = G.seed; r.planted = t.fault;
+      if (t.fault) { const ch = CHECK_OF[fault]; out.planted[ch] = (out.planted[ch] || 0) + 1; if (r.fails.includes(ch)) out.caught[ch] = (out.caught[ch] || 0) + 1; }
+      out.attempts[id] = Object.assign(r, { export: r.verdict === 'fail' ? null : TUFT.exportTuft(t) });
+      if (!t.fault && r.verdict !== 'fail') pool[key].push({ id, t, r, opt });
+    }
+  }
+  // queue: per species x family, 3 best + 2 most different from those (z-scored features), like ImprovPose autoqc v4
+  const all = Object.values(pool).flat(), F = all[0].r.features.length, mu = [], sd = [];
+  for (let i = 0; i < F; i++) { const v = all.map(a => a.r.features[i]); mu[i] = v.reduce((a, b) => a + b, 0) / v.length; sd[i] = Math.sqrt(v.reduce((a, b) => a + (b - mu[i]) ** 2, 0) / v.length) || 1; }
+  const z = a => a.r.features.map((v, i) => (v - mu[i]) / sd[i]), dist = (a, b) => Math.hypot(...z(a).map((v, i) => v - z(b)[i]));
+  for (const [key, L0] of Object.entries(pool)) {
+    const pass = L0.filter(a => a.r.verdict === 'pass'), L = pass.length >= 5 ? pass : L0;
+    const best = L.slice().sort((a, b) => b.r.score - a.r.score || a.r.seed - b.r.seed).slice(0, 3), rest = L.filter(a => !best.includes(a)), pick = best.slice();
+    for (let j = 0; j < 2 && rest.length; j++) { rest.sort((a, b) => Math.min(...pick.map(p => dist(b, p))) - Math.min(...pick.map(p => dist(a, p)))); pick.push(rest.shift()); }
+    out.queue[key] = pick.map(p => p.id); pool[key] = pick;
+  }
+  const A = Object.values(out.attempts);
+  out.summary = { total: A.length, pass: A.filter(a => a.verdict === 'pass').length, flag: A.filter(a => a.verdict === 'flag').length, fail: A.filter(a => a.verdict === 'fail').length,
+    flags: A.flatMap(a => a.flags).reduce((m, f) => (m[f] = (m[f] || 0) + 1, m), {}),
+    catchRate: Object.fromEntries(Object.keys(out.planted).map(k => [k, `${out.caught[k] || 0}/${out.planted[k]}`])) };
+  return { out, pool };
+}
+
+// ---------- view: one page per species, columns = families, rows = 3 best + 2 most different ----------
+let R0, page = 0, born = 0;
+function show(p) { page = p; born = performance.now() / 1000; }
+function frame() {
+  const now = performance.now() / 1000, t = now - born, sps = TUFT.SPECIES, P = sps.length + 1, pg = page % P;
+  ctx.fillStyle = '#171a14'; ctx.fillRect(0, 0, W, H); ctx.textAlign = 'left'; ctx.fillStyle = '#e8e8dc';
+  const fs = 13 * DPR; ctx.font = `600 ${fs * 1.6}px Georgia`;
+  if (pg === sps.length) { // summary page
+    const S = R0.out.summary; let y = H * .12;
+    ctx.fillText(`pollination round ${RUN} — ${S.total} tufts grown`, W * .05, y); ctx.font = `${fs * 1.3}px system-ui`; y += fs * 3;
+    const line = s => { ctx.fillText(s, W * .05, y); y += fs * 2.1; };
+    line(`pass ${S.pass} · flag ${S.flag} · fail ${S.fail}`);
+    line('flags: ' + Object.entries(S.flags).map(([k, v]) => `${k} ${v}`).join(' · '));
+    line('planted-fault catch rate: ' + Object.entries(S.catchRate).map(([k, v]) => `${k} ${v}`).join(' · '));
+    line('rules checked: one species · native scale (no resized atom, no size keys) · hierarchy (no level skip) · nothing floating');
+    line('queue: per species × family, 3 best + 2 most different → ' + Object.values(R0.out.queue).flat().length + ' survivors');
+  } else {
+    const sp = sps[pg], fams = Object.keys(SPEC.families), cw = W / fams.length, rows = 5, ch = (H - fs * 4) / rows * 1.0, s = ch * .95 / 2400;
+    ctx.fillText(`${sp} — survivors by family (3 best, 2 most different)`, W * .02, fs * 2.2);
+    ctx.font = `${fs}px system-ui`; ctx.textAlign = 'center';
+    fams.forEach((fam, c) => {
+      ctx.fillStyle = '#e8e8dc99'; ctx.fillText(fam, cw * (c + .5), fs * 3.6);
+      (R0.pool[sp + '/' + fam] || []).forEach((it, r) => {
+        const x = cw * (c + .5), y = fs * 4 + ch * (r + 1) - ch * .05, a = Math.min(1, Math.max(0, (t - c * .15 - r * .1) / .8));
+        if (a) TUFT.draw(ctx, it.t, x, y, s, now, 1, a, Math.min(.4, s * 1.2));
+      });
+    });
+  }
+  if (!Q.get('hold') && t > +(Q.get('secs') || 14)) show(page + 1);
+  requestAnimationFrame(frame);
+}
+addEventListener('click', () => { if (!document.fullscreenElement) { document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {}); return; } show(page + 1); });
+TUFT.load().then(() => { R0 = round(); window.ROUND = R0.out; show(+(Q.get('page') || 0)); frame(); });
+</script></body></html>

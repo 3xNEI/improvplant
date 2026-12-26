@@ -1,0 +1,69 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no"><title>ImprovPlant field</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none}canvas{display:block;width:100vw;height:100vh}
+#cap{position:fixed;left:2vw;top:2vh;font:600 2.2vh Georgia,serif;color:#fff;text-shadow:0 0 6px #000a}</style></head>
+<body><canvas id="cv"></canvas><div id="cap"></div>
+<script src="catalog.js"></script><script src="spec/tufts.js"></script><script src="tuft.js"></script>
+<script>
+'use strict';
+// Views. One uniform zoom per view (native PSD px -> screen px): parts are never scaled against each other.
+//  lab:     12 tufts, 3 per species (dandelion, buttercup / bellflower, garlic), labelled with their genome
+//  species: 12 tufts of one species (cycles through species)
+//  field:   rows of unique tufts, depth by overlap and placement only (no perspective scaling)
+const Q = new URLSearchParams(location.search), cv = document.getElementById('cv'), ctx = cv.getContext('2d'), cap = document.getElementById('cap');
+let W, H, DPR, mode = Q.get('mode') || 'lab', scene = null, seedBase = (Q.get('seed') | 0) || (Date.now() % 1e6), born = 0, spIdx = 0;
+const SECS = +(Q.get('secs') || 14), MODES = ['lab', 'species', 'field'];
+function resize() { DPR = Math.min(devicePixelRatio || 1, 2); W = cv.width = innerWidth * DPR; H = cv.height = innerHeight * DPR; }
+addEventListener('resize', () => { resize(); make(); }); resize();
+const NATIVE_H = 2400; // reference tuft height in PSD px
+
+function make() {
+  seedBase += 97; born = performance.now() / 1000;
+  const items = []; let s;
+  if (mode === 'lab' || mode === 'species') {
+    const cols = 6, rows = 2, cw = W / cols, ch = H / rows; s = ch * .86 / NATIVE_H;
+    const sp = TUFT.SPECIES[spIdx++ % TUFT.SPECIES.length];
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const i = r * cols + c, species = mode === 'species' ? sp : TUFT.SPECIES[r * 2 + (c >= 3 ? 1 : 0)];
+      const tf = TUFT.build(seedBase * 31 + i, { species });
+      items.push({ tf, x: cw * (c + .5) - (tf.b[0] + tf.b[2]) / 2 * s * .5, y: ch * (r + 1) - ch * .07, lab: TUFT.label(tf.g), d: i * .1 });
+    }
+    cap.textContent = mode === 'species' ? sp + ' — 12 recombinations' : 'tuft lab — 3 per species';
+  } else {
+    s = H * .42 / NATIVE_H; const rows = 5; let k = 0;
+    const sps = TUFT.SPECIES;
+    for (let r = 0; r < rows; r++) {
+      const y = H * (.52 + .12 * r), n = 9;
+      for (let i = 0; i < n; i++) {
+        // species come in patches along the row, like a real meadow
+        const species = sps[Math.floor((i / n + r * .37 + Math.sin(r * 2.1) * .2) * sps.length + 4) % sps.length];
+        const tf = TUFT.build(seedBase * 131 + k++, { species });
+        items.push({ tf, x: W * (i + .5 + (r % 2) * .5 + Math.sin(k * 7.1) * .3) / n, y: y + Math.sin(k * 3.3) * H * .015, d: r * .8 + i * .08, flip: k % 2 ? 1 : -1 });
+      }
+    }
+    cap.textContent = 'flower field — ' + items.length + ' unique tufts, one scale';
+  }
+  scene = { mode, items, s, RS: Math.min(.5, s * 1.1) };
+}
+function bg() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  if (scene.mode !== 'field') { g.addColorStop(0, '#24291f'); g.addColorStop(1, '#151812'); }
+  else { g.addColorStop(0, '#bfe3f2'); g.addColorStop(.42, '#f2ecd2'); g.addColorStop(.47, '#9fbb68'); g.addColorStop(1, '#4b6a2a'); }
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+}
+function frame() {
+  const now = performance.now() / 1000, t = now - born;
+  bg();
+  if (scene.mode !== 'field') { ctx.strokeStyle = '#ffffff14'; ctx.lineWidth = 2; for (let c = 1; c < 6; c++) { ctx.beginPath(); ctx.moveTo(W * c / 6, 0); ctx.lineTo(W * c / 6, H); ctx.stroke(); } ctx.beginPath(); ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.stroke(); }
+  for (const it of scene.items) {
+    const a = Math.min(1, Math.max(0, (t - it.d) / 1)); if (!a) continue;
+    TUFT.draw(ctx, it.tf, it.x, it.y, scene.s, now, it.flip || 1, a, scene.RS);
+    if (it.lab) { ctx.fillStyle = '#e8e8dccc'; ctx.font = `${10 * DPR}px system-ui`; ctx.textAlign = 'center'; ctx.fillText(it.lab, W / 12 * (2 * Math.floor(it.x / (W / 6)) + 1), it.y + 15 * DPR, W / 6 - 8); }
+  }
+  if (!Q.get('hold') && t > SECS) { if (!Q.get('mode')) mode = MODES[(MODES.indexOf(mode) + 1) % MODES.length]; make(); }
+  requestAnimationFrame(frame);
+}
+addEventListener('click', () => { if (!document.fullscreenElement) { document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {}); return; } make(); });
+window.FIELD = { make, setMode: m => { mode = m; make(); } };
+TUFT.load().then(() => { make(); frame(); });
+</script></body></html>

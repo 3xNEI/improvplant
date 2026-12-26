@@ -1,0 +1,39 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>ImprovPlant catalogue</title>
+<style>
+html,body{margin:0;height:100%;background:#1d211c;color:#e9eadf;font:13px/1.2 system-ui,sans-serif;overflow:hidden}
+#hd{display:flex;gap:18px;align-items:baseline;padding:10px 16px 4px}
+#hd h1{margin:0;font:600 22px Georgia,serif}#hd .r{opacity:.6}
+#g{display:flex;flex-wrap:wrap;gap:6px;padding:6px 14px;align-content:flex-start}
+.c{position:relative;background:#2b3029;border-radius:6px;overflow:hidden}
+.c canvas{display:block}
+.c b{position:absolute;left:0;right:0;bottom:0;padding:3px 5px;background:#000a;font-weight:500;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#lg{position:fixed;right:14px;top:12px;font-size:12px;opacity:.8}
+#lg i{display:inline-block;width:9px;height:9px;border-radius:50%;margin:0 4px 0 10px}
+</style>
+<div id=hd><h1 id=t>catalogue</h1><span class=r id=sub></span></div>
+<div id=lg><i style="background:#4f4"></i>base <i style="background:#f55"></i>tip <i style="background:#4af"></i>attach <i style="background:#fd4"></i>spine</div>
+<div id=g></div>
+<script>
+const Q=new URLSearchParams(location.search), ORDER=['petal','disc','leaf','stem','flower','bud','branch','plant','mass'];
+let parts=[],page=0;
+addEventListener('click',()=>{if(!document.fullscreenElement)document.documentElement.requestFullscreen({navigationUI:'hide'}).catch(()=>{});else show(++page)});
+fetch('art/catalog.json').then(r=>r.json()).then(j=>{parts=j.parts;show(ORDER.indexOf(Q.get('role'))>=0?ORDER.indexOf(Q.get('role')):0);
+ if(!Q.get('hold'))setInterval(()=>show(++page),+(Q.get('secs')||12)*1000)});
+function show(p){
+ page=(p+ORDER.length)%ORDER.length;const role=ORDER[page],L=parts.filter(q=>q.role===role);
+ t.textContent=role==='leaf'?'leaves':role+'s';sub.textContent=L.length+' parts · '+[...new Set(L.map(q=>q.species))].join(', ');
+ g.innerHTML='';const W=innerWidth-28,H=innerHeight-60;
+ // choose cell size to fit all
+ let best=60;for(let s=60;s<600;s+=4){const cols=Math.floor(W/(s*.75+6)),rows=Math.ceil(L.length/cols);if(rows*(s+6)<=H)best=s}
+ const ch=best,cw=Math.round(best*.75);
+ for(const q of L){const d=document.createElement('div');d.className='c';const c=document.createElement('canvas');
+  c.width=cw*2;c.height=ch*2;c.style.width=cw+'px';c.style.height=ch+'px';d.append(c);d.insertAdjacentHTML('beforeend',`<b>${q.name}</b>`);g.append(d);
+  const im=new Image();im.onload=()=>{const x=c.getContext('2d'),k=Math.min(c.width/q.w,(c.height-26)/q.h)*.92,w=q.w*k,h=q.h*k,ox=(c.width-w)/2,oy=(c.height-26-h)/2+2;
+   x.drawImage(im,ox,oy,w,h);const P=a=>[ox+a[0]*w,oy+a[1]*h];
+   if(['branch','plant','stem','mass'].includes(role)){x.strokeStyle='#fd4a';x.lineWidth=3;x.beginPath();q.spine.forEach((a,i)=>{const[u,v]=P(a);i?x.lineTo(u,v):x.moveTo(u,v)});x.stroke()}
+   const dot=(a,col)=>{const[u,v]=P(a);x.fillStyle=col;x.beginPath();x.arc(u,v,7,0,7);x.fill();x.strokeStyle='#000';x.lineWidth=2;x.stroke()};
+   if(role==='leaf'){dot(q.attach,'#4af')}else if(role==='flower'||role==='bud'){dot(q.centre,'#4af')}else{dot(q.base,'#4f4');dot(q.tip,'#f55')}
+  };im.src='art/'+q.file}
+}
+</script>

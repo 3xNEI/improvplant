@@ -1,0 +1,16 @@
+art/
+parts/
+assets/
+rounds/
+cast*/
+clouds/
+dist/
+catalog.js
+manifest.js
+scene/fields/
+scene/elite.json
+*.psd
+*.xcf
+*.png
+*.jpg
+.DS_Store

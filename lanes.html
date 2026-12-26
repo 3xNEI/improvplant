@@ -1,0 +1,990 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no"><title>ImprovPlant lanes</title>
+<style>html,body{margin:0;height:100%;background:#4b6a2a;overflow:hidden;touch-action:none}canvas{display:block;width:100vw;height:100vh}
+#tint,#stars,#cshade,#rays{position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none}#tint,#cshade{mix-blend-mode:multiply;display:none}#rays{mix-blend-mode:screen;display:none}#cap{position:fixed;left:0;right:0;bottom:0;height:1.9vh;line-height:1.9vh;padding:0 1vw;font:1.25vh ui-monospace,Menlo,monospace;color:#ffffffd0;background:#0000004d;white-space:nowrap;overflow:hidden;pointer-events:none}
+#card{position:fixed;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;background:#000;color:#f4ecd8;opacity:0;transition:opacity .5s;pointer-events:none;font-family:Georgia,serif}#ct{font-size:7vh;letter-spacing:.04em}#cs{margin-top:1.5vh;font:2.2vh ui-monospace,Menlo,monospace;opacity:.7}
+#panel{position:fixed;right:1.5vw;top:1.5vh;padding:8px 12px;background:#000a;color:#fff;font:13px system-ui;border-radius:8px;display:none}
+#panel input{width:180px;vertical-align:middle}</style></head>
+<body><canvas id="cv"></canvas><canvas id="cshade"></canvas><canvas id="rays"></canvas><div id="tint"></div><canvas id="stars"></canvas><div id="cap"></div><div id="card"><div id="ct"></div><div id="cs"></div></div>
+<div id="panel">wind <input id="wind" type="range" min="0" max="2" step="0.01"> <span id="wv"></span></div>
+<script>{ const v = new URLSearchParams(location.search).get('v') || Date.now();   // cache-bust: the tablet kept a stale tuft.js (2026-12-04)
+  for (const f of ['catalog.js', 'spec/tufts.js', 'tuft.js', 'cast.js']) document.write(`<script src="${f}?v=${v}"><\/script>`); }</script>
+<script>
+'use strict';
+const showErr = m => { let d = document.getElementById('err'); if (!d) { d = document.createElement('div'); d.id = 'err'; d.style.cssText = 'position:fixed;left:1vw;top:1vh;max-width:90vw;font:1.4vh ui-monospace,monospace;color:#ff9090;background:#000a;padding:4px 8px;z-index:9;white-space:pre-wrap'; document.body.appendChild(d); } d.textContent = ('ERR ' + m).slice(0, 400); };
+addEventListener('error', e => showErr(e.message + ' @' + (e.filename || '').split('/').pop() + ':' + e.lineno + ':' + e.colno + ' ' + ((e.error && e.error.stack) || '').split('\n').slice(1, 3).join(' | ')));
+addEventListener('unhandledrejection', e => showErr(e.reason && (e.reason.stack || e.reason.message) || e.reason));
+// Lane field on a placement matrix (scene/lanes.json, world metres) with characters in the corridors (scene/cast.json).
+// The look stays 2D: every tuft and character is an upright card facing the camera. One pinhole camera (lens shift for the horizon)
+// gives each card its screen position, its one scale (F/d px per metre) and the depth order.
+// Render cache (atoms, assembly and scale untouched): every tuft baked once to one sprite that sways from its base; far rows use a
+// flattened strip (two sway phases). Cards very close to the camera fade out. Wind (0..1) drives sway, a travelling gust front and a lean.
+// ?cam=lanes|lowTruck|peek|dollyThrough|parallax|follow|tour (default tour) · ?overlay=1 · ?fps=1 · ?wind=0..1 · ?panel=1
+// first tap = fullscreen, then taps toggle the overlay (with the wind panel). Remote: LANES.setWind(v), LANES.setCam(name).
+const Q = new URLSearchParams(location.search), cv = document.getElementById('cv'), MAIN = cv.getContext('2d'), cap = document.getElementById('cap');
+let ctx = MAIN;
+// water (rice paddy): a reflection pass draws every row and walker flipped about its own ground line into a half-res canvas, which is
+// laid on the water (mirrored sky) under the scene with a soft ripple. REFL is true during that pass; RS = its scale.
+let STAGE = null;   // act.stage {ids, corridors, x:[x0,x1]}: gather some walkers near the camera (doc shots); the rest leave the field
+let REFL = false, RS = 1, WATER = Q.get('water') ? {} : null, rcv = null, rctx = null;
+// ?show=1: variety show. Acts from scene/show.json (field, cam or inline camDef, wind, storm, day, dayAt, secs, title) play in turn
+// with a title card; scenes swap in place (no reload, so fullscreen stays). ?act=N starts at act N.
+const sjson = u => { const x = new XMLHttpRequest(); x.open('GET', u + (u.includes('?') ? '&' : '?') + 'nc=' + Date.now(), false); x.send(); return JSON.parse(x.responseText); };   // nc: the tablet caches small JSON heuristically
+const SHOW = Q.get('show') ? sjson('scene/show.json') : null; let actI = SHOW ? (Q.has('act') ? +Q.get('act') : Q.get('shuffle') === '0' ? 0 : (Math.random() * SHOW.acts.length) | 0) % SHOW.acts.length : 0;   // Pedro, 13 Dec: random order (?shuffle=0 keeps the list order)
+const FIELDS = SHOW ? sjson('scene/fields/index.json') : [];
+if (SHOW) { Q.set('field', SHOW.acts[actI].field); }
+// ?field=ID loads a saved field preset (scene/fields/index.json): its scene file and its default URL params (explicit params still win).
+let FIELD = (() => { const id = Q.get('field'); if (!id) return null; const x = new XMLHttpRequest(); x.open('GET', 'scene/fields/index.json?nc=' + Date.now(), false); x.send();
+  const f = JSON.parse(x.responseText).find(e => e.id === id); if (!f) return null; for (const [k, v] of Object.entries(f.params || {})) if (!Q.has(k)) Q.set(k, v); return f; })();
+if (SHOW) { const A = SHOW.acts[actI]; if (A.swarm) Q.set('swarm', A.swarm); for (const k of ['cam', 'storm', 'day', 'dayAt', 'wind']) Q.delete(k); for (const k of ['cam', 'day', 'dayAt', 'wind']) if (A[k] != null) Q.set(k, A[k]); if (A.storm) Q.set('storm', 1); if (A.camDef) Q.set('cam', 'act'); }
+const SCENE_FILE = FIELD ? 'scene/fields/' + FIELD.file : 'scene/lanes.json';
+const panel = document.getElementById('panel'), slider = document.getElementById('wind'), wv = document.getElementById('wv');
+let W, H, S, cast = [], overlay = !!Q.get('overlay'), layers = [], fsAsked = false, fps = 0, CAM = Q.get('cam') || 'tour';
+let wind = null, windManual = Q.has('wind'), windNow = 0;
+function resize() { const R = Q.get('w') ? 1 : +Q.get('res') || 1; W = cv.width = +Q.get('w') || Math.round(innerWidth * R); H = cv.height = +Q.get('h') || Math.round(innerHeight * R); }   // res<1: render smaller, CSS scales up (fill-rate)   // ?w=&h= fixed size for recording       // DPR capped at 1: the TV can't show more
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v)), lerp = (a, b, t) => a + (b - a) * t, smooth = t => t * t * (3 - 2 * t);
+
+// ---------- matrix ----------
+let ELITE_FILE = null;                                              // scene/elite.json: snapshot for browsers without the evolution state
+function elite(sp) {
+  // the curated pool (scene/elite.json, refreshed with the artist's anti verdicts) wins; ?elite=local uses this browser's evolve state
+  let st = {}; if (Q.get('elite') === 'local' || !ELITE_FILE) { try { st = JSON.parse(localStorage.getItem('improvplant.evo')) || {}; } catch {} }
+  if (!st.elite && ELITE_FILE) st = ELITE_FILE;
+  const out = []; for (const [key, L] of Object.entries(st.elite || {})) { const [s, fam] = key.split('/'); if (s === sp) for (const P of L) out.push({ fam, P }); }
+  return out.sort((a, b) => (b.P._s ?? 0) - (a.P._s ?? 0));
+}
+const SCALE = Math.max(1, +Q.get('scale') || 1);
+function expand() {                                                  // ?scale=N: N x the rows (and corridors); the 10 nearest stay as authored
+  if (SCALE === 1) return; const base = S.rows, n = base.length * SCALE, off = n - base.length;
+  S.rows = Array.from({ length: n }, (_, i) => i >= off ? { ...base[i - off], i } : { i, species: base[i % base.length].species, far: true });
+  S.corridors = Array.from({ length: n - 1 }, (_, i) => i >= off ? { ...S.corridors[i - off], i, between: [i, i + 1] } : { i, between: [i, i + 1], slot: 1, dir: i % 2 ? 1 : -1 });
+  for (const a of cast) a.corridor += off; S.backdrop = [];
+}
+// smooth value-noise-ish patch field 0..1 (sum of skewed sines), scale in metres
+function patch(x, z, s, sc) { const a = x / sc, b = z / sc * 1.6;
+  const v = .5 * Math.sin(1.0 * a + .6 * b + s * 1.7) + .3 * Math.sin(-.7 * a + 1.3 * b + s * 3.1 + 2) + .2 * Math.sin(2.3 * a - 1.9 * b + s * 5.3) + .15 * Math.sin(3.7 * a + 2.9 * b + s * 2.2);
+  return clamp(.5 + .43 * v, 0, 1); }
+function buildScene() {
+  expand();
+  SINK = Q.get('sink') != null ? +Q.get('sink') : (S.sink ? S.sink.max : 0);
+  layers = []; const n = S.rows.length, G = S.grid, SUB = (S.subRows || {}).dz || [0];
+  S.rows.forEach((r, i) => { r.z = G.zNear + G.rowSpacing * (n - 1 - i); });
+  S.corridors.forEach(c => { c.z = S.rows[c.between[1]].z + S.corridorOffset; if (!c.x) { const h = Math.round(.9 * c.z + 7); c.x = [-h, h]; } });
+  for (const r of S.rows) if (r.far) { const h = Math.round(.9 * r.z + 7); r.x = [-h, h]; }
+  for (const b of S.backdrop || []) { const h = Math.round(.9 * b.z + 7); b.x = [-h, h]; b.backdrop = true; }
+  for (const r of [...S.rows, ...(S.backdrop || [])]) {
+    if (r.far) { layers.push({ kind: 'row', z: r.z, r, far: true, cells: [] }); continue; }
+    const mk = (sp, tufts, src) => { const pool = src === 'elite' ? elite(sp) : []; return tufts.map((seed, j) => {
+      const e = pool[j], opt = e ? { species: sp, family: e.fam, override: Object.fromEntries(Object.entries(e.P).filter(([k]) => k[0] !== '_')) } : { species: sp };
+      const t = TUFT.build(seed, opt);
+      return { t, elite: !!e, sway: t.units.reduce((a, u) => a + u.sway, 0) / t.units.length * .6, sf: t.units[0].sf, ph: t.units[0].ph, sp };
+    }); };
+    // meadow rows (r.mix): each tuft is still one species, but which species grows where follows smooth patch fields (clumps with
+    // blurry edges at 0.5-15 m, a buttercup haze with dense mats, bellflower clumps, sparse dandelions) instead of rows of one species.
+    const bySp = r.mix ? Object.fromEntries(r.mix.map(m => [m.species, mk(m.species, m.tufts.slice(0, m.n || r.nPer || 6), r.source)])) : null;   // few tufts per species per row: every unique tuft is a baked sprite (memory)
+    const uniq = r.mix ? Object.values(bySp).flat() : mk(r.species, r.tufts, r.source);
+    const nc = Math.floor((r.x[1] - r.x[0]) / r.cell), cells = []; let top = 0, bot = 0;
+    for (let j = 0; j < nc; j++) {
+      let u = uniq[(j * 7 + r.i * 3) % uniq.length]; const h = (Math.sin((r.i + 1) * 91.7 + j * 12.9898) * 43758.5453) % 1;
+      if (r.mix) { const xx = r.x[0] + (j + .5) * r.cell, z = r.z, roll = Math.abs((Math.sin((r.i + 7) * 13.7 + j * 4.1414) * 24634.6345) % 1);
+        let tot = 0, ws = r.mix.map(m => { const v = m.w * Math.pow(patch(xx, z, m.seed || 0, m.scale || 6), m.sharp || 1.5); return v; });
+        const ex = r.mix.findIndex((m, k) => m.excl && ws[k] > m.excl);                 // exclusive species (wild garlic): its own irregular stand, nothing else inside
+        ws = ws.map((v, k) => ex >= 0 ? (k === ex ? 1 : 0) : (r.mix[k].excl ? 0 : v)); ws.forEach(v => tot += v);
+        if (roll > clamp(Math.max(tot, r.floor || 0), 0, 1) * (r.density || 1)) continue;   // floor: no bare ground between patches                       // clearings where every species is thin
+        let pick = roll / Math.max(1e-6, clamp(Math.max(tot, r.floor || 0), 0, 1)) * tot * .9999, k = 0;   // stays inside the weights (floor cells used to fall through to the last species)
+        while (k < ws.length - 1 && pick > ws[k]) pick -= ws[k++];
+        const L = bySp[r.mix[k].species]; u = L[(j * 7 + r.i * 3) % L.length]; }
+      const sub = r.sub || SUB; if (r.gaps) { const g = r.gaps, xx = r.x[0] + (j + .5) * r.cell; if ((((xx / g.period + (g.phase || 0)) % 1) + 1) % 1 > g.duty) continue; }   // patterned rows: tufts only in the 'on' part of each period
+      const sk = (r.sink != null ? r.sink : SINK) * Math.pow(Math.abs((Math.sin((r.i + 3) * 47.1 + j * 78.233) * 43758.5453) % 1), 1.3);
+      cells.push({ sink: r.backdrop ? 0 : sk, j, x: r.x[0] + (j + .5) * r.cell + h * r.cell * .3, dz: r.backdrop ? 0 : r.mix ? (Math.abs(h) - .5) * (r.spread || .9) : sub[(j * 3) % sub.length] + h * .05, u, flip: h > 0 ? 1 : -1 });
+      top = Math.min(top, u.t.b[1]); bot = Math.max(bot, u.t.b[3]);
+    }
+    cells.sort((a, b) => b.dz - a.dz);                                  // far sub-row first
+    layers.push({ kind: 'row', z: r.z, r, cells, uniq, top: top * S.plantPxToM * 1.1, bot: bot * S.plantPxToM + .05, elite: uniq.filter(u => u.elite).length });
+  }
+  for (const c of S.corridors) layers.push({ kind: 'corridor', z: c.z, c, walkers: cast.filter(a => a.corridor === c.i) });
+  for (const a of cast) { if (a.home == null) a.home = a.corridor; a.corridor = a.home; a.roam = null; if (a.mode === 'depth') { a.mode = 'travel'; a.cur = null; } const c = S.corridors[a.corridor]; if (c) a.x = (a.slot || 0) * c.slot; }
+  CAST.setCorridors(S.corridors);
+  layers.sort((a, b) => b.z - a.z); layersBack = null;                                   // far to near
+}
+// ---------- bakes: one sprite per tuft, one strip per far row ----------
+// Dense rows (r.clump = K): K neighbouring tufts of the same sub-row are composited into one sprite (same tufts, same spots, native scale),
+// so a 4x row costs about the same number of draws as before. A clump sways by a shear from its base (keeps every foot on the ground).
+function bakeClumps(L, K) {
+  const groups = {}, out = [];
+  const nSub = (L.r.sub || (S.subRows || {}).dz || [0]).length; for (const cl of L.cells) (groups[(cl.j * 3) % nSub] ||= []).push(cl);
+  for (const g of Object.values(groups)) {
+    g.sort((a, b) => a.x - b.x);
+    for (let i = 0; i < g.length; i += K) {
+      const m = g.slice(i, i + K), s = m[0].u.sprS, pxm = s / S.plantPxToM;
+      let hw = 0, top = 0, bot = 0; for (const cl of m) { const b = cl.u.t.b; hw = Math.max(hw, (b[2] - b[0]) / 2 * s); top = Math.min(top, b[1]); bot = Math.max(bot, b[3]); }
+      const x0 = m[0].x, x1 = m[m.length - 1].x, pad = hw + 2, Y0 = -top * s + 2;
+      const c = document.createElement('canvas'), x = c.getContext('2d'); c.width = Math.ceil((x1 - x0) * pxm + 2 * pad); c.height = Math.ceil((bot - top) * s + 4);
+      for (const cl of m) {
+        const b = cl.u.t.b, X = (cl.x - x0) * pxm + pad; x.save(); x.translate(X - (b[0] + b[2]) / 2 * s * cl.flip, 0); x.scale(cl.flip, 1);
+        x.drawImage(cl.u.spr, b[0] * s - 1, Y0 + b[1] * s - 1); x.restore();
+      }
+      const xc = (x0 + x1) / 2; out.push({ spr: c, sprS: s, xc, cx: (xc - x0) * pxm + pad, Y0, dz: m[0].dz, u: m[0].u, j: m[0].j, hwM: c.width / 2 / pxm, topM: top * S.plantPxToM });
+    }
+  }
+  return out.sort((a, b) => b.dz - a.dz);
+}
+function haze(c, z) {
+  const Hz = S.haze; if (!Hz) return; const a = Math.min(Hz.max, Math.max(0, (z - Hz.start) / Hz.dist)); if (!a) return;
+  const x = c.getContext('2d'); x.save(); x.globalCompositeOperation = 'source-atop'; x.globalAlpha = a; x.fillStyle = Hz.color; x.fillRect(0, 0, c.width, c.height); x.restore();
+}
+function camZRange() {
+  const P = S.presets, zs = [S.camera.z];
+  for (const [k, p] of Object.entries(P)) if (p && p.from) { if (p.from.z != null) zs.push(p.from.z); if (p.to && p.to.z != null) zs.push(p.to.z); }
+  return [Math.min(...zs), Math.max(...zs)];
+}
+function bake() {
+  const F = S.camera.focal * H, [zmin, zmax] = camZRange(), LD = S.lod;
+  S._tmpl = {};
+  if (SCALE > 1) for (const L of layers) if (L.kind === 'row' && !L.far && !S._tmpl[L.r.species]) {   // one 40 m strip per species, tiled on far rows
+    const wm = 40, ppm = F / 24 * 1.25, ss = ppm * S.plantPxToM, h = Math.ceil((L.bot - L.top) * ppm), c = document.createElement('canvas');
+    c.width = Math.ceil(wm * ppm); c.height = h; const x = c.getContext('2d');
+    for (let j = 0; j < wm / .45; j++) { const u = L.uniq[(j * 7) % L.uniq.length], b = u.t.b; TUFT.draw(x, u.t, (j + .5) * .45 * ppm - (b[0] + b[2]) / 2 * ss, -L.top * ppm, ss, 0, 1, 1, Math.min(.5, ss)); }
+    haze(c, 40); S._tmpl[L.r.species] = { c, wm, ppm, top: L.top };
+  }
+  for (const L of layers) if (L.kind === 'row' && !L.far) {
+    const s = Math.min(+Q.get('spr') || LD.spriteMaxScale, F * S.plantPxToM / Math.max(1.5, L.z - zmax));
+    for (const u of L.uniq) {
+      const b = u.t.b, c = document.createElement('canvas'), x = c.getContext('2d');
+      c.width = Math.ceil((b[2] - b[0]) * s) + 2; c.height = Math.ceil((b[3] - b[1]) * s) + 2;
+      TUFT.draw(x, u.t, -b[0] * s + 1, -b[1] * s + 1, s, 0, 1, 1, Math.min(.5, s)); haze(c, L.z); u.spr = c; u.sprS = s;
+    }
+    L.strips = null;
+    if (L.z - zmin >= LD.stripMinD || L.r.backdrop) {                  // strip at the rest camera (with headroom)
+      const ppm = F / Math.max(1, L.z - S.camera.z) * 1.25, ss = ppm * S.plantPxToM;
+      const w = Math.ceil((L.r.x[1] - L.r.x[0]) * ppm), h = Math.ceil((L.bot - L.top) * ppm);
+      L.ppm = ppm; L.strips = [0, 1.9].map(ph => {
+        const c = document.createElement('canvas'), x = c.getContext('2d'); c.width = w; c.height = h;
+        x.save(); x.beginPath(); x.rect(0, 0, w, -L.top * ppm); x.clip();   // ground line: sunk tufts are cut here
+        for (const cl of L.cells) { const b = cl.u.t.b; TUFT.draw(x, cl.u.t, (cl.x - L.r.x[0]) * ppm - (b[0] + b[2]) / 2 * ss * cl.flip, -L.top * ppm + cl.sink * (b[3] - b[1]) * ss, ss, ph, cl.flip, 1, Math.min(.5, ss)); }
+        x.restore();
+        haze(c, L.z); return c;
+      });
+    }
+    L.clumps = L.r.clump > 1 ? bakeClumps(L, L.r.clump) : null;
+    for (const u of L.uniq) { for (const un of u.t.units) un.cv = null; u.t.RS = null; }   // per-unit canvases no longer needed (RS reset: a later bake re-rasterises; tufts are shared across acts)
+    // Hand the baked canvases to the GPU once as ImageBitmaps: drawing a 2D canvas into the screen canvas re-uploads it every frame on the tablet
+    if (!Q.get('nobitmap') && self.createImageBitmap) {
+      for (const u of L.uniq) createImageBitmap(u.spr).then(bm => { u.spr = bm; });
+      if (L.strips) L.strips.forEach((s, i) => createImageBitmap(s).then(bm => { if (L.strips) L.strips[i] = bm; }));
+    }
+  }
+  bakeBand(F, zmin);
+}
+// LOD tier 3 (impostor band, after Horizon Zero Dawn's layered far vegetation): every row at least bandMinD behind the nearest
+// camera is composited back-to-front, at the rest camera, into ONE wide panorama (two sway phases). It is drawn as one image in
+// place of many overlapping strips (the GPU cost on the tablet is overdraw). Parallax between those rows is lost; when the camera
+// comes closer than bandMinD*0.8 (dolly, sweep) or turns round, the rows fall back to their own strips.
+let BAND = null;
+function bakeBand(F, zmin) {
+  BAND = null; const LD = S.lod, minD = LD.bandMinD || (LD.stripMinD + 5); if (Q.get('noband')) return;
+  const Ls = layers.filter(L => L.kind === 'row' && !L.far && L.strips && !L.r.backdrop && L.z - zmin >= minD); if (Ls.length < 2) return;
+  const R = S.camera, zN = Math.min(...Ls.map(L => L.z)), dN = zN - R.z, ax = W / 2, ay = R.horizon * H + F * R.camH / dN;
+  let y0 = 1e9, y1 = -1e9; const geo = Ls.map(L => { const d = L.z - R.z, s = F / d, k = s / L.ppm, sy = R.horizon * H + F * R.camH / d, top = sy + L.top * s;
+    y0 = Math.min(y0, top); y1 = Math.max(y1, top + L.strips[0].height * k); return { L, k, sx: W / 2 + F * (L.r.x[0] - R.x) / d, top }; });
+  const bw = Math.min(8000, W * 3), ox = (bw - W) / 2, bh = Math.ceil(y1 - y0) + 2;
+  const mk = ph => { const c = document.createElement('canvas'); c.width = bw; c.height = bh; const x = c.getContext('2d');
+    for (const g of geo) { const im = g.L.strips[ph]; x.drawImage(im, g.sx + ox, g.top - y0, im.width * g.k, im.height * g.k); } return c; };
+  BAND = { c: [mk(0), mk(1)], zN, dN, ax, ay, ox, y0, set: new Set(Ls), far: Ls.reduce((a, L) => L.z > a.z ? L : a), minD };
+  if (!Q.get('keepstrips')) for (const L of Ls) L.strips = null;   // memory: the band replaces their strips (close-up fallback = sprites)
+  if (!Q.get('nobitmap') && self.createImageBitmap) BAND.c.forEach((cv, i) => createImageBitmap(cv).then(bm => { if (BAND) BAND.c[i] = bm; }));
+}
+function bandOn(c) { if (!BAND || (c.b || 1) < 0) return false; return BAND.zN - c.z >= Math.min(BAND.minD * .8, BAND.dN * .55); }
+function drawBand(c, now, w) {
+  const F = c.focal * H, dNow = BAND.zN - c.z, sc = BAND.dN / dNow, axN = W / 2 + F * (0 - c.x) / dNow, ayN = c.horizon * H + F * c.camH / dNow;
+  const dx = axN + (-BAND.ox - BAND.ax) * sc, dy = ayN + (BAND.y0 - BAND.ay) * sc, a = BAND.c[0], bw = a.width * sc, bh = a.height * sc;
+  const mix = .5 + .5 * Math.sin(now * (.7 + 3 * w + 6 * stormAmt(w)) + BAND.zN), lean = .04 * w * w;
+  ctx.save(); ctx.translate(0, ayN); ctx.transform(1, 0, -lean, 1, 0, 0); ctx.translate(0, -ayN);
+  ctx.drawImage(a, dx, dy, bw, bh); ctx.globalAlpha = mix; ctx.drawImage(BAND.c[1], dx, dy, bw, bh); ctx.globalAlpha = 1; ctx.restore(); drawn++;
+}
+
+// ---------- wind ----------
+function windAt(t) {
+  const Wd = S.wind, T = Wd.tour; let w;
+  if (Q.get('gust')) { const P = +Q.get('rec') || 20, ph = clamp(t / P, 0, 1); w = T.calm + (T.peak - T.calm) * Math.pow(Math.sin(Math.PI * ph), 2); }
+  else if (windManual || CAM !== 'tour') w = wind;
+  else { const P = T.period, ph = (t % P) / P, lo = STORM ? T.stormCalm : T.calm, hi = STORM ? T.stormPeak : T.peak; w = lo + (hi - lo) * Math.pow(Math.max(0, Math.sin(Math.PI * ph)), 2); }
+  // storm (w > 1): the wind itself pulses in fast, irregular bursts
+  const s = stormAmt(w); if (s > 0) w += s * Wd.storm.turbulence * (Math.sin(1.7 * t) * .5 + Math.sin(2.9 * t + 1.3) * .3 + Math.sin(6.1 * t + .4) * .2);
+  return clamp(w, 0, Wd.storm.max);
+}
+let STORM = !!Q.get('storm');
+const PROF = !!Q.get('prof'); let prof = { n: 0, bg: 0, rows: 0, walk: 0, all: 0, gap: 0 }, profText = '', lastFrameMs = 0;   // ?prof=1: JS time per frame vs frame interval in the status bar
+const SMOOTH = Q.get('smooth') || 'low';   // plant sprite filter. 'medium'/'high' (mipmaps) cost the Tab S7 ~20 ms/frame at 700 cards: 19 fps vs 30 with 'low'. Sprites are baked near display size, so 'low' (bilinear) looks the same.
+let SINK = 0;   // per-tuft sink into the ground, fraction of tuft height (seeded per cell; never a rescale)
+const stormAmt = w => clamp(w - 1, 0, 1);
+const Wk = () => 2 * Math.PI / S.wind.wavelength;
+const wSpeed = w => S.wind.speed * (1 + S.wind.storm.speedGain * stormAmt(w));
+function gust(x, z, t, w = 0) {
+  const Wd = S.wind, a = x * Wd.dirX + z * Wd.dirZ, s = stormAmt(w);
+  let g = .6 + .4 * Math.sin(Wk() * .3 * (wSpeed(w) * t - a));
+  if (s > 0) g += s * (.45 * Math.sin(Wk() * 1.3 * (wSpeed(w) * 1.6 * t - a) + 1.1) + .3 * Math.sin(Wk() * 2.7 * (wSpeed(w) * 2.3 * t - x * .8 + z * .6)));
+  return Math.max(0, g);
+}
+function swayAngle(u, x, z, t, w, j) {
+  if (CLASSIC) return swayClassic(u, x, z, t, w, j);
+  // wind currents: the field sits still in a light breeze; gust packets (cat's paws) roll across it along a slowly veering wind.
+  // Each plant leans with the packet passing over it and rocks back after; ripples travel inside the packet. No global shaking.
+  const Wd = S.wind, s = stormAmt(w), g = currents(x, z, t, w), lean = (Wd.leanC || .26) * (.25 * w + g) * dirS;
+  const rock = (u.sway * .6 + .05 * g) * (.4 + w) * Math.sin(t * (1.1 + .5 * s) + u.ph * 6.3 + j * .9);   // own slow rock, a bit bigger in a gust
+  const ripple = .05 * g * Math.sin(2.4 * (x * dirS * .9 + z * .3) - t * (3 + 2 * s) + u.ph);                // honami: waves inside the packet
+  const flutter = s * .04 * g * Math.sin(t * 7 + u.ph * 3 + j * 1.9);
+  return lean + rock + ripple + flutter;
+}
+const CLASSIC = Q.get('windModel') === 'classic';
+const hash = n => { const v = Math.sin(n * 127.1 + 311.7) * 43758.5453; return v - Math.floor(v); };
+let dirS = 1, curT = -1, PK = [];
+function packets(t, w) {          // once per frame: packet centres/sizes for this time
+  if (t === curT) return PK; curT = t; PK = [];
+  const s = stormAmt(w), C = S.wind.currents || {}, base = Math.atan2(S.wind.dirZ, S.wind.dirX);
+  const ang = base + .45 * Math.sin(t * .031) + .2 * Math.sin(t * .097 + 1.3), ux = Math.cos(ang), uz = Math.sin(ang); dirS = Math.sign(ux) || 1;
+  const N = Math.round((C.n || 4) * (1 + 1.5 * s) * (.6 + w * .8)), life = (C.life || 16) / (1 + .8 * s);
+  for (let i = 0; i < N; i++) {
+    const ti = t / life + i / N + hash(i) , k = Math.floor(ti), ph = ti - k, h = hash(i * 7 + k * 13), h2 = hash(i * 3 + k * 29);
+    const along = -34 + 68 * ph, lat = (h - .5) * 36, cx = along * ux - lat * uz, cz = 17 + (along * uz + lat * ux) * .35;
+    PK.push({ cx, cz, ux, uz, ra: 2.5 + 3 * h2, rl: 12 + 16 * h, amp: (.5 + .9 * h2) * Math.sin(Math.PI * ph) * (1 + .6 * s) });
+  }
+  return PK;
+}
+function currents(x, z, t, w) {
+  let g = 0; for (const P of packets(t, w)) { const dx = x - P.cx, dz = (z - P.cz) * 2.5, pa = dx * P.ux + dz * P.uz, pl = -dx * P.uz + dz * P.ux;
+    // long front across the wind: sharp leading edge, slow trailing decay, then a small rebound (plants spring back past upright)
+    const q = pa > 0 ? pa / P.ra : pa / (2.2 * P.ra), l2 = pl * pl / (P.rl * P.rl); if (l2 > 9 || q < -6) continue;
+    const el = Math.exp(-l2); g += P.amp * el * (Math.exp(-q * q) - .28 * Math.exp(-(q + 2.2) * (q + 2.2))); }
+  return g;
+}
+// ---------- petals: carried by the same wind currents (Ghost-of-Tsushima style), coloured by the field's species ----------
+const PCOL = { garlic: '#f3f1e6', bellflower: '#4a2a63', buttercup: '#f2cf2a', dandelion: '#f6d33c' };
+// Flying pieces: small ellipse petals plus real loose atoms (flowers, leaves, petals, buds of the field's species) drawn at their
+// native scale (plantPxToM, never resized; a downsampled render cache only). Vortices travel with the wind and spin pieces up in whirls.
+const FLY_ROLES = { flower: 1, leaf: 1, petal: 1, bud: 1, disc: 1 };
+let SWARM = +Q.get('swarm') || 1, petals = [], petalCols = ['#f3f1e6'], flyAtoms = [], vort = [];
+function petalsInit() {
+  petalCols = [...new Set(S.rows.flatMap(r => r.mix ? r.mix.map(m => m.species) : [r.species]).map(s => PCOL[s]).filter(Boolean))]; petals = [];
+  const sp = new Set(S.rows.flatMap(r => r.mix ? r.mix.map(m => m.species) : [r.species])); flyAtoms = [];
+  for (const a of TUFT.C.filter(a => FLY_ROLES[a.role] && sp.has(a.species))) {
+    const im = new Image(); im.src = a.src; const fa = { a, im, c: null, k: .35 };
+    im.onload = () => { const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(im.width * fa.k)); c.height = Math.max(1, Math.round(im.height * fa.k)); c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); fa.c = c; };
+    flyAtoms.push(fa);
+  }
+  const N = Math.min(30000, Math.round(300 * SWARM)), nAtom = Math.min(700, Math.round(N / 4)), every = Math.max(1, Math.round(N / Math.max(1, nAtom)));
+  for (let i = 0; i < N; i++) { const atom = flyAtoms.length && i % every === 0 ? flyAtoms[(i / every | 0) % flyAtoms.length] : null;
+    petals.push({ x: (Math.random() - .5) * 60, y: Math.random() * 2.5, z: 7 + Math.random() * 20, r: Math.random() * 6.3, vr: 1 + Math.random() * 5, c: petalCols[i % petalCols.length], sz: .018 + Math.random() * .02, on: i / N, atom }); }
+}
+function petalsStep(t, dt, w) {
+  const P = packets(t, w), ux = P.length ? P[0].ux : 1, uz = P.length ? P[0].uz : 0, live = SWARM > 1 ? 1 : clamp(.1 + .55 * w, 0, 1), s = stormAmt(w);
+  // vortices: born upwind, carried across, spin pieces round in the vertical plane and lift them
+  vort = vort.filter(v => t - v.t0 < v.life); const want = Math.round(1 + 2 * w + 2 * s);
+  const wantV = Math.round(want * (1 + Math.log2(Math.max(1, SWARM)))); while (vort.length < wantV) vort.push({ t0: t, life: 9 + Math.random() * 10, x: -Math.sign(ux) * (10 + Math.random() * 18), z: 8 + Math.random() * 18, y: .9 + Math.random() * .8, R: 1.2 + Math.random() * 1.6, om: (Math.random() < .5 ? -1 : 1) * (2 + 2 * w) });
+  for (const v of vort) { const g = currents(v.x, v.z, t, w); v.x += ux * (1.2 + 4 * (.2 * w + g)) * dt; v.z += uz * .5 * dt; v.a = Math.sin(Math.PI * clamp((t - v.t0) / v.life, 0, 1)); }
+  for (const p of petals) { if (p.on > live) continue; const g = currents(p.x, p.z, t, w), heavy = p.atom ? .6 : 1, v = (1 + 7 * (.2 * w + Math.max(0, g))) * heavy;
+    let vx = ux * v, vy = (Math.sin(t * 1.7 + p.r) * .6 + g * 1.2 - .5 * (p.atom ? 1.4 : 1)), vz = uz * v * .5;
+    for (const V of vort) { const dx = p.x - V.x, dy = p.y - V.y, dz = p.z - V.z; if (Math.abs(dz) > 1.6 || Math.abs(dx) > V.R * 2.5) continue;
+      const r = Math.hypot(dx, dy) + .05, f = V.a * Math.exp(-((r - V.R) * (r - V.R)) / (V.R * V.R)) * Math.exp(-dz * dz);
+      vx += -dy / r * V.om * V.R * f; vy += dx / r * V.om * V.R * f + .8 * f; }
+    p.x += vx * dt; p.y += vy * dt; p.z += vz * dt; p.r += p.vr * dt * (1 + g);
+    if (p.y < .05) p.y = .05 + Math.random() * .1; if (p.y > 4) p.y = 4;
+    if (p.x > 30 || p.x < -30 || p.z < 6 || p.z > 28) { if (SWARM > 1 && P.length && Math.random() < .7) { const K = P[(Math.random() * P.length) | 0]; p.x = K.cx + (Math.random() - .5) * K.ra * 2; p.z = clamp(K.cz + (Math.random() - .5) * 4, 7, 27); } else { p.x = -Math.sign(ux) * (24 + Math.random() * 6); p.z = 7 + Math.random() * 20; } p.y = .2 + Math.random() * 1.8; } }
+  petals.sort(VIEWB < 0 ? (a, b) => a.z - b.z : (a, b) => b.z - a.z);
+}
+let petalI = 0, VIEWB = 1, layersBack = null;
+function drawPetals(c, zMin, w) {
+  const live = SWARM > 1 ? 1 : clamp(.1 + .55 * w, 0, 1), paths = {};
+  for (; petalI < petals.length && (VIEWB < 0 ? petals[petalI].z <= zMin : petals[petalI].z >= zMin); petalI++) { const p = petals[petalI]; if (p.on > live) continue; const q = proj(c, p.x, p.z); if (!q) continue;
+    const sy = q.sy - q.s * p.y; if (q.sx < -60 || q.sx > W + 60 || sy < -60 || sy > H + 60) continue;
+    if (p.atom) { const fa = p.atom; if (!fa.c) continue; const k = q.s * S.plantPxToM / fa.k; if (fa.c.width * k < 1.5) continue;
+      ctx.globalAlpha = fade(q.d); ctx.setTransform(k * Math.cos(p.r), k * Math.sin(p.r), -k * Math.sin(p.r) * (.4 + .6 * Math.abs(Math.cos(p.r * .7))), k * Math.cos(p.r) * (.4 + .6 * Math.abs(Math.cos(p.r * .7))), q.sx, sy);
+      ctx.drawImage(fa.c, -fa.c.width / 2, -fa.c.height / 2); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; drawn++; continue; }
+    const r = Math.max(.6, q.s * p.sz), P2 = paths[p.c] || (paths[p.c] = new Path2D()); P2.moveTo(q.sx + r, sy); P2.ellipse(q.sx, sy, r, r * (.35 + .65 * Math.abs(Math.sin(p.r))), p.r, 0, 6.3); }
+  for (const k in paths) { ctx.fillStyle = k; ctx.fill(paths[k]); }
+}
+// ---------- rain (09 Dec): streaks in world space, carried by the storm wind; splashes near the camera; the scene darkens as it gets wet ----------
+// ?rain=0..1 sets the amount (0 = off); with no ?rain it follows the storm: none in a breeze, rising with stormAmt(w). Per act: "rain": .8 or false.
+// Drops live in the world (x, y, z in metres) like the petals, so they keep parallax under a moving camera and interleave with the rows by depth.
+let RAINQ = Q.has('rain') ? +Q.get('rain') : null, rainAmt = 0, rainWet = 0, drops = [], splashes = [], dropI = 0;
+const RAIN_N = Math.round(+Q.get('rainN') || 4000), RAIN_V = 8.5, RAIN_EXP = .028;   // drops at full rain, fall speed m/s, streak exposure s
+function rainTarget(w) { if (RAINQ != null) return clamp(RAINQ, 0, 1); return STORM ? clamp(.15 + 1.1 * stormAmt(w), 0, 1) : 0; }
+function rainSpawn(d, c, top) {   // a drop somewhere in the view at distance d, at the top of the frame (or anywhere in height when filling)
+  const b = c.b || 1, F = c.focal * H, half = W / 2 * d / F * 1.15, yTop = c.horizon * H * d / F + c.camH + .3;
+  return { x: c.x + (Math.random() * 2 - 1) * half, z: c.z + d * b, y: top ? yTop + Math.random() * 1.5 : Math.random() * yTop, d0: d, ph: Math.random() };
+}
+function rainStep(c, t, dt, w) {
+  const want = rainTarget(w); if (!rainStep.on) { rainStep.on = 1; rainAmt = rainWet = want; }   // a take starts already raining
+  rainAmt += (want - rainAmt) * Math.min(1, dt * .6); rainWet += (rainAmt - rainWet) * Math.min(1, dt * .15);   // eases in; the ground stays wet a while after
+  const n = Math.round(RAIN_N * rainAmt); if (n < 1 && !splashes.length) { drops.length = 0; return; }
+  const b = c.b || 1, P = packets(t, w), ux = P.length ? P[0].ux : 1, F = c.focal * H;
+  while (drops.length < n) { const d = .7 + 30 * Math.pow(Math.random(), 1.9); drops.push(rainSpawn(d, c, false)); }   // more drops near: they fill the frame
+  if (drops.length > n) drops.length = n;
+  splashes = splashes.filter(q => t - q.t0 < .22);
+  for (let i = 0; i < drops.length; i++) { const p = drops[i], g = currents(p.x, p.z, t, w);
+    p.vx = ux * (1.2 + 5 * (.25 * w + Math.max(0, g))); p.x += p.vx * dt; p.y -= RAIN_V * dt;
+    const d = (p.z - c.z) * b;
+    if (p.y <= 0) { if (d < 12 && Math.random() < .6) splashes.push({ x: p.x, z: p.z, t0: t, k: .6 + Math.random() * .6 }); drops[i] = rainSpawn(.7 + 30 * Math.pow(Math.random(), 1.9), c, true); continue; }
+    const half = W / 2 * Math.max(d, .3) / F * 1.3; if (d < .5 || d > 40 || Math.abs(p.x - c.x) > half) drops[i] = rainSpawn(.7 + 30 * Math.pow(Math.random(), 1.9), c, true);
+  }
+  drops.sort(VIEWB < 0 ? (a, q) => a.z - q.z : (a, q) => q.z - a.z); dropI = 0;
+}
+function drawRain(c, zMin, t) {   // drops (and splashes) farther than zMin, in three depth bands (thin and faint far, brighter near)
+  if (!drops.length && !splashes.length) return;
+  const B = [new Path2D(), new Path2D(), new Path2D()];
+  for (; dropI < drops.length && (VIEWB < 0 ? drops[dropI].z <= zMin : drops[dropI].z >= zMin); dropI++) { const p = drops[dropI], q = proj(c, p.x, p.z); if (!q) continue;
+    const sy = q.sy - q.s * p.y; if (q.sx < -40 || q.sx > W + 40 || sy < -200 || sy > H + 40) continue;
+    let L = q.s * RAIN_V * RAIN_EXP; const dx = q.s * (p.vx || 0) * RAIN_EXP * (c.b || 1); const Lm = 110 * H / 960, k = L > Lm ? Lm / L : 1; L *= k;
+    const band = q.d < 4 ? 2 : q.d < 12 ? 1 : 0; B[band].moveTo(q.sx, sy); B[band].lineTo(q.sx - dx * k, sy - L); }
+  ctx.lineCap = 'round';
+  const st = [[1, '168,182,204', .38], [1.5, '186,199,218', .45], [2.3, '214,224,238', .5]];   // mid-tone streaks: darker than the sky, lighter than the field
+  for (let i = 0; i < 3; i++) { ctx.lineWidth = st[i][0] * H / 960; ctx.strokeStyle = `rgba(${st[i][1]},${(st[i][2] * (.55 + .45 * rainAmt)).toFixed(3)})`; ctx.stroke(B[i]); }
+  if (zMin === 1e9 || zMin === -1e9) {   // splashes last, on top: a flat ring on the ground and two droplets thrown up
+    const R = new Path2D(), Dp = new Path2D();
+    for (const s of splashes) { const q = proj(c, s.x, s.z); if (!q) continue; const a = (t - s.t0) / .22, r = q.s * .05 * s.k * (.3 + a); if (!(r > 0)) continue;   // a splash timed before t0 (act change) gave a negative radius and stopped the frame loop
+      R.moveTo(q.sx + r, q.sy); R.ellipse(q.sx, q.sy, r, r * .3, 0, 0, 6.3);
+      const hgt = q.s * .06 * s.k * Math.sin(Math.PI * a); for (const o of [-1, 1]) { const ex = q.sx + o * r * .8, ey = q.sy - hgt, rr = Math.max(.6, q.s * .006); Dp.moveTo(ex + rr, ey); Dp.arc(ex, ey, rr, 0, 6.3); } }
+    ctx.lineWidth = Math.max(.8, H / 1200); ctx.strokeStyle = 'rgba(232,238,245,.45)'; ctx.stroke(R); ctx.fillStyle = 'rgba(236,242,248,.55)'; ctx.fill(Dp);
+  }
+}
+function rainGrade() {   // wet, overcast light: cool multiply over the whole frame plus a pale veil of distant rain along the horizon
+  if (rainWet < .01) return; const c = lastC; ctx.save();
+  ctx.globalCompositeOperation = 'multiply'; ctx.fillStyle = `rgba(120,138,160,${(.42 * rainWet).toFixed(3)})`; ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = 'source-over'; const hz = (c ? c.horizon : .4) * H, g = ctx.createLinearGradient(0, hz - H * .22, 0, hz + H * .06);
+  g.addColorStop(0, 'rgba(200,210,222,0)'); g.addColorStop(.75, `rgba(200,210,222,${(.32 * rainWet).toFixed(3)})`); g.addColorStop(1, 'rgba(200,210,222,0)');
+  ctx.fillStyle = g; ctx.fillRect(0, hz - H * .22, W, H * .28); ctx.restore();
+}
+let lastC = null;
+function swayClassic(u, x, z, t, w, j) {
+  const Wd = S.wind, g = gust(x, z, t, w), k = Wk(), s = stormAmt(w), a = x * Wd.dirX + z * Wd.dirZ;
+  const flutter = s * Wd.storm.flutter * Math.sin(t * (9 + 5 * s) + u.ph * 3 + j * 1.9) * g;
+  return (u.sway * (1 + 2 * w) + Wd.swayGain * w * g) * Math.sin(k * (wSpeed(w) * t - a) * (1 + .3 * w) + u.ph + j * .7) + Wd.lean * w * w * g + flutter;
+}
+
+// ---------- camera: absolute keyframe presets; the tour blends between them ----------
+let followX = 0, curName = null, blendFrom = null, blendT0 = 0, lastCam = null;
+function presetCam(name, tt, dt) {
+  const P = S.presets[name] || {}, c = { ...S.camera };
+  if (P.sweep) {   // travel the field end to end, turn round (180 deg, billboards keep facing the camera), come back
+    const Sw = P.sweep, T = P.period || 90, u = (tt % T) / T, go = u < .5, v = go ? u / .5 : (u - .5) / .5, e = smooth(v);
+    c.z = go ? lerp(Sw.z0, Sw.z1, e) : lerp(Sw.z1, Sw.z0, e); c.b = go ? 1 : -1; c.x = (Sw.x || 0) + (Sw.drift || 0) * Math.sin(2 * Math.PI * u);
+    c.camH = Sw.camH || c.camH; c.horizon = Sw.horizon || c.horizon; c.turn = Math.min(Math.abs(u - .5), u, 1 - u) * T;   // seconds from a turn
+    return c;
+  }
+  if (P.walker) {
+    const a = cast.find(a => a.id === P.walker), cor = a && S.corridors[a.corridor];
+    if (a && cor) { if (Math.abs(a.x - followX) > 10) followX = a.x; followX += (a.x - followX) * Math.min(1, dt * 1.5); c.x = followX; c.z = (a.roam ? a.z : cor.z) - P.behind; }
+    c.camH = P.camH; c.horizon = P.horizon; return c;
+  }
+  const e = .5 - .5 * Math.cos(2 * Math.PI * tt / (P.period || 12)), f = { ...c, ...(P.from || {}) }, to = { ...f, ...(P.to || {}) };
+  for (const k of ['x', 'z', 'camH', 'horizon']) c[k] = lerp(f[k], to[k], e);
+  return c;
+}
+function camAt(t, dt) {
+  const P = S.presets; let name = CAM, tt = t;
+  if (CAM === 'tour') { const seq = P.tour, lens = seq.map(n => P[n].period || 12), T = lens.reduce((a, b) => a + b, 0); tt = t % T; for (let i = 0; i < seq.length; i++) { if (tt < lens[i]) { name = seq[i]; break; } tt -= lens[i]; } }
+  if (name !== curName) { blendFrom = lastCam; blendT0 = t; curName = name; }
+  let c = presetCam(name, tt, dt);
+  const bl = P.blend || 2, k = (t - blendT0) / bl;
+  if (blendFrom && k < 1 && (blendFrom.b || 1) === (c.b || 1)) { const s = smooth(clamp(k, 0, 1)); for (const key of ['x', 'z', 'camH', 'horizon']) c[key] = lerp(blendFrom[key], c[key], s); }
+  c.name = name; lastCam = c; return c;
+}
+function proj(c, x, z) { const b = c.b || 1, d = (z - c.z) * b, F = c.focal * H; if (d < .3) return null; return { sx: W / 2 + F * (x - c.x) * b / d, sy: c.horizon * H + F * c.camH / d, s: F / d, d }; }
+const fade = d => clamp((d - S.lod.fadeNear[0]) / (S.lod.fadeNear[1] - S.lod.fadeNear[0]), 0, 1);
+
+function bg(c) {
+  const hz = clamp(c.horizon, .02, .97), g = ctx.createLinearGradient(0, 0, 0, H);
+  if (WATER) { g.addColorStop(0, '#bfe3f2'); g.addColorStop(hz * .9, '#f2ecd2'); g.addColorStop(hz, '#e9e4cc'); g.addColorStop(Math.min(1, hz + .02), '#d6dcc6'); g.addColorStop(Math.min(1, hz + .25), '#9cc4cf'); g.addColorStop(1, '#5d8f9e'); }   // water: the sky mirrored, deeper blue toward the camera
+  else { g.addColorStop(0, '#bfe3f2'); g.addColorStop(hz * .9, '#f2ecd2'); g.addColorStop(hz + .02, '#b9c98a'); g.addColorStop(Math.min(1, hz + .2), '#a3bd68'); g.addColorStop(1, '#4b6a2a'); }
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+}
+// ---------- ground texture: grass in true perspective ----------
+// A tileable grass tile (short blades, clumps, a few darker gaps) is drawn over the ground gradient in thin horizontal strips;
+// each strip maps the tile onto the ground plane at its own depth (x across, z into the distance), so the grass shrinks and
+// packs toward the horizon and slides with the camera like the flowers. Mip levels stop shimmer far off. ?grass=0 off.
+const GRASS = Q.get('grass') !== '0', GT = .7;   // GT: metres per tile
+const GMIPS = (() => { if (!GRASS) return null;
+  const N = 256, c = document.createElement('canvas'); c.width = c.height = N; const g = c.getContext('2d'); let s = 7;
+  const R = () => { s = (s * 16807) % 2147483647; return s / 2147483647; };
+  // soft clumps (lighter and darker patches)
+  for (let i = 0; i < 60; i++) { const x = R() * N, y = R() * N, r = 10 + R() * 26, dark = R() < .5;
+    for (const ox of [-N, 0, N]) for (const oy of [-N, 0, N]) { const gr = g.createRadialGradient(x + ox, y + oy, 0, x + ox, y + oy, r);
+      gr.addColorStop(0, dark ? 'rgba(40,70,20,.22)' : 'rgba(190,215,120,.18)'); gr.addColorStop(1, 'rgba(0,0,0,0)'); g.fillStyle = gr; g.fillRect(x + ox - r, y + oy - r, 2 * r, 2 * r); } }
+  // blades: short tapered strokes leaning a little, mostly up (the tile's v axis runs into the distance, so blades read as tufts)
+  const cols = ['#4f7f2a', '#6e9a38', '#3c6a22', '#8fb34c', '#a9c562', '#2f5419'];
+  for (let i = 0; i < 4200; i++) { const x = R() * N, y = R() * N, len = 3 + R() * 9, lean = (R() - .5) * 4, w = .6 + R() * 1.1;
+    g.strokeStyle = cols[Math.floor(R() * cols.length)]; g.globalAlpha = .35 + R() * .5; g.lineWidth = w; g.lineCap = 'round';
+    for (const ox of [-N, 0, N]) for (const oy of [-N, 0, N]) { g.beginPath(); g.moveTo(x + ox, y + oy); g.quadraticCurveTo(x + ox + lean * .3, y + oy + len * .5, x + ox + lean, y + oy + len); g.stroke(); } }
+  g.globalAlpha = 1; const mips = [c];
+  for (let n = N / 2; n >= 16; n /= 2) { const m = document.createElement('canvas'); m.width = m.height = n; const mg = m.getContext('2d'); mg.imageSmoothingQuality = 'high'; mg.drawImage(mips[mips.length - 1], 0, 0, n, n); mips.push(m); }
+  return mips; })();
+let GPAT = null;
+function drawGround(c) {
+  if (!GMIPS || WATER) return;
+  if (!GPAT) GPAT = GMIPS.map(m => ctx.createPattern(m, 'repeat'));
+  const hy = clamp(c.horizon, .02, .97) * H, F = c.focal * H, b = c.b || 1;
+  ctx.save();
+  for (let y = H; y > hy + 1;) {
+    const hgt = Math.max(2, (y - hy) * .05), y0 = Math.max(hy + 1, y - hgt), ym = (y + y0) / 2, d = F * c.camH / (ym - hy), s = F / d, m = F * c.camH / (d * d);
+    if (d > 70) break;
+    let L = 0; while (L < GMIPS.length - 1 && s * GT / GMIPS[L].width < .55) L++;   // pick the mip so a texel is ~half a pixel or more
+    const n = GMIPS[L].width, a = s * GT / n, dv = m * GT / n, z = c.z + d * b, e = W / 2 - c.x * s * b;
+    const P = GPAT[L]; P.setTransform(new DOMMatrix([a * b, 0, 0, -dv * b, e, ym + z * m]));
+    ctx.globalAlpha = .85 * clamp((70 - d) / 30, 0, 1); ctx.fillStyle = P; ctx.fillRect(0, y0, W, y - y0 + .6); y = y0;
+  }
+  ctx.restore();
+}
+// upright blades: a tile of standing blades (transparent, 256 px = GT metres wide, 72 px tall) drawn as fringes along rows fixed
+// in the world (spacing grows with distance), each fringe's base on its own ground line, scaled by 1/d but not foreshortened,
+// so near the camera blades poke up as real tufts and far off they pack into a carpet. Rows have their own offsets (no columns).
+const GFR = (() => { if (!GRASS) return null;
+  // four tiles with their own seed, density, height mix and lean (wind-combed, upright, sparse tall, dense short)
+  const mk = (seed, count, hMin, leanK, tallP) => {
+    const N = 256, Hh = 72, c = document.createElement('canvas'); c.width = N; c.height = Hh; const g = c.getContext('2d'); let s = seed;
+    const R = () => { s = (s * 16807) % 2147483647; return s / 2147483647; };
+    const cols = ['#4a7a27', '#5f8f31', '#3a6620', '#7ea845', '#98bd58', '#2e5219', '#6b9a3a', '#8a9f3e', '#557a2c'];
+    for (let i = 0; i < count; i++) {
+      // clumped: blades gather round a few seeds of tufts, some strays
+      const x = R() < .7 ? ((Math.floor(R() * 9) + .5) / 9 * N + (R() - .5) * 26 + N) % N : R() * N;
+      const tall = R() < tallP, h = Hh * (tall ? .7 + .3 * R() : hMin + (1 - hMin) * R() ** 1.6) * (.85 + .15 * R()), w = .9 + R() * (tall ? 1.4 : 2.4), lean = (R() - .5 + leanK) * h * .7;
+      g.fillStyle = cols[Math.floor(R() * cols.length)]; g.globalAlpha = .7 + R() * .3;
+      for (const ox of [-N, 0, N]) { g.beginPath(); g.moveTo(x + ox - w, Hh); g.quadraticCurveTo(x + ox - w * .4 + lean * .25, Hh - h * .55, x + ox + lean, Hh - h);
+        g.quadraticCurveTo(x + ox + w * .4 + lean * .25, Hh - h * .55, x + ox + w, Hh); g.closePath(); g.fill(); } }
+    const mips = [c]; for (let n = N / 2; n >= 16; n /= 2) { const m = document.createElement('canvas'); m.width = n; m.height = Math.max(2, Hh * n / N); const mg = m.getContext('2d'); mg.imageSmoothingQuality = 'high'; mg.drawImage(mips[mips.length - 1], 0, 0, m.width, m.height); mips.push(m); }
+    return mips; };
+  return [mk(11, 520, .25, .25, .08), mk(23, 600, .3, 0, .05), mk(37, 260, .2, -.1, .35), mk(53, 760, .15, .1, .02)]; })();
+let GFP = null;
+function drawGrassFringe(c) {
+  if (!GFR || WATER || (c.b || 1) < 0) return;
+  if (!GFP) GFP = GFR.map(v => v.map(m => ctx.createPattern(m, 'repeat-x')));
+  const hy = clamp(c.horizon, .02, .97) * H, F = c.focal * H;
+  ctx.save();
+  // far to near; LOD bands: spacing .14 m to 5 m, .4 m to 14 m, 1.1 m to 40 m
+  const bands = [[14, 40, 1.1], [5, 14, .4], [.6, 5, .14]];
+  for (const [dn, df, step] of bands) {
+    for (let k = Math.floor((c.z + df) / step); k * step > c.z + dn; k--) {
+      const z = k * step, d = z - c.z, s = F / d, ym = hy + F * c.camH / d; if (ym > H + 80) continue;
+      // per row (stable in the world): which tile, offset, height, width stretch and density
+      const h1 = ((k * 2654435761) >>> 0) / 4294967296, h2 = ((k * 2246822519 + 7) >>> 0) / 4294967296, h3 = ((k * 3266489917 + 13) >>> 0) / 4294967296, V = GFR[Math.floor(h2 * GFR.length)];
+      let L = 0; while (L < V.length - 1 && s * GT / V[L].width < .6) L++;
+      const n = V[L].width, sx = .8 + .45 * h3, a = s * GT / n * sx, ay = s * GT / n * (.65 + .75 * h1), hh = V[L].height * ay; if (hh < 1.2) continue;
+      const off = h1 * GT * 3, e = W / 2 - (c.x + off) * s;
+      const P = GFP[GFR.indexOf(V)][L]; P.setTransform(new DOMMatrix([a, 0, 0, ay, e, ym - hh]));
+      ctx.globalAlpha = clamp((df - d) / (df * .25), 0, 1) * clamp((d - dn) / (step * 2), 0, 1) * (d > 30 ? clamp((40 - d) / 10, 0, 1) : 1);
+      ctx.globalAlpha *= .7 + .3 * h3; ctx.fillStyle = P; ctx.fillRect(0, ym - hh, W, hh + .5);
+    }
+  }
+  ctx.restore();
+}
+let drawn = 0;
+function drawRow(L, c, now, w) {
+  const r = L.r, b = c.b || 1, d = (L.z - c.z) * b; if (d < .3) return;
+  if (BAND && BAND.set.has(L) && bandOn(c)) { if (L === BAND.far) { if (REFL) { const sy = c.horizon * H + c.focal * H * c.camH / (BAND.zN - c.z); ctx.save(); ctx.translate(0, 2 * sy); ctx.scale(1, -1); drawBand(c, now, w); ctx.restore(); } else drawBand(c, now, w); } L.mode = 'band'; return; }
+  if (L.far) {
+    const T = S._tmpl[r.species]; if (!T) return; const F = c.focal * H, s = F / d, k = s / T.ppm, sy = c.horizon * H + F * c.camH / d;
+    if (T.c.height * k < .5) return;
+    const half = (W / 2) / s + 2, o = (r.i * 7.3) % T.wm; L.mode = 'tiled'; if (REFL) { ctx.save(); ctx.translate(0, 2 * sy); ctx.scale(1, -1); }
+    for (let x = Math.floor((c.x - half - o) / T.wm) * T.wm + o; x < c.x + half; x += T.wm) { ctx.drawImage(T.c, W / 2 + (x - c.x) * s * b - (b < 0 ? T.wm * s : 0), sy + T.top * s, T.wm * s, T.c.height * k); drawn++; }
+    if (REFL) ctx.restore(); return;
+  }
+  if (L.strips && d >= S.lod.stripMinD) {
+    L.mode = 'strip';
+    const p = proj(c, b > 0 ? r.x[0] : r.x[1], L.z), k = p.s / L.ppm, mix = .5 + .5 * Math.sin(now * (.7 + 3 * w + 6 * stormAmt(w)) + L.z), lean = S.wind.lean * w * w * gust(c.x, L.z, now, w) + stormAmt(w) * S.wind.storm.flutter * .5 * Math.sin(now * 7 + L.z * 1.3);
+    const dx = p.sx, dy = p.sy + L.top * p.s, sw = L.strips[0].width, sh = L.strips[0].height;
+    const s0 = Math.max(0, (-dx - sh * k) / k), s1 = Math.min(sw, (W - dx + sh * k) / k); if (s1 <= s0) return;
+    ctx.save(); ctx.translate(0, p.sy); if (REFL) ctx.scale(1, -1); ctx.transform(1, 0, -lean, 1, 0, 0); ctx.translate(0, -p.sy);
+    ctx.drawImage(L.strips[0], s0, 0, s1 - s0, sh, dx + s0 * k, dy, (s1 - s0) * k, sh * k);
+    ctx.globalAlpha = mix; ctx.drawImage(L.strips[1], s0, 0, s1 - s0, sh, dx + s0 * k, dy, (s1 - s0) * k, sh * k); ctx.globalAlpha = 1; ctx.restore();
+    return;
+  }
+  L.mode = 'sprite';
+  if (L.clumps) {
+    for (const cl of L.clumps) {
+      const p = proj(c, cl.xc, L.z + cl.dz); if (!p) continue; const a = fade(p.d); if (!a) continue;
+      const half = cl.hwM * p.s; if (p.sx + half < 0 || p.sx - half > W || (REFL ? p.sy > H : p.sy + cl.topM * p.s > H)) continue;
+      const k = p.s * S.plantPxToM / cl.sprS, sh = Math.tan(swayAngle(cl.u, cl.xc, L.z, now, w, cl.j));
+      ctx.globalAlpha = a; ctx.setTransform(k * RS, 0, -sh * k * RS, (REFL ? -k : k) * RS, p.sx * RS, p.sy * RS); ctx.drawImage(cl.spr, -cl.cx, -cl.Y0); drawn++;
+    }
+    ctx.setTransform(RS, 0, 0, RS, 0, 0); ctx.globalAlpha = 1; return;
+  }
+  for (const cl of L.cells) {
+    const p = proj(c, cl.x, L.z + cl.dz); if (!p) continue; const a = fade(p.d); if (!a) continue;
+    const u = cl.u, s = p.s * S.plantPxToM, b = u.t.b, half = (b[2] - b[0]) * s;
+    if (p.sx + half < 0 || p.sx - half > W || (REFL ? p.sy > H : p.sy + b[1] * s > H)) continue;
+    ctx.globalAlpha = a; ctx.save(); ctx.translate(p.sx - (b[0] + b[2]) / 2 * s * cl.flip, p.sy); if (REFL) ctx.scale(1, -1); ctx.rotate(swayAngle(u, cl.x, L.z, now, w, cl.j));
+    ctx.scale(s / u.sprS * cl.flip, s / u.sprS);
+    if (cl.sink) { const sw = u.spr.width, sh = u.spr.height, sk = cl.sink * (b[3] - b[1]) * u.sprS; ctx.drawImage(u.spr, 0, 0, sw, sh - sk, b[0] * u.sprS - 1, b[1] * u.sprS - 1 + sk, sw, sh - sk); }
+    else ctx.drawImage(u.spr, b[0] * u.sprS - 1, b[1] * u.sprS - 1);
+    ctx.restore(); drawn++;
+  }
+  ctx.globalAlpha = 1;
+}
+// ?safe=.06: social re-takes. No figure may touch the frame edge: walkers fade out before their box gets within that fraction of
+// the width/height of an edge (box estimated from the canon height; dances reach about .3 h to each side). ?stagex=x0,x1 narrows a staged act.
+const SAFE = Q.get('safe') != null ? +Q.get('safe') : Q.get('rec') ? .06 : 0;   // recordings (social) default to .06; ?safe=0 turns it off
+function safeA(p, hM) { if (!SAFE) return 1; const h = p.s * hM, hw = h * .3, m = SAFE * W, r = .04 * W;
+  const room = Math.min(p.sx - hw - m, W - m - (p.sx + hw), p.sy - h - SAFE * H, H - SAFE * H - p.sy + h * .05); return clamp(room / r, 0, 1); }
+function applyStage(st) {
+  if (st && Q.get('stagex')) st = Object.assign({}, st, { x: Q.get('stagex').split(',').map(Number) });
+  STAGE = st || null; let i = 0;
+  for (const a of cast) {
+    a.off = !!(STAGE && (a.clone || (STAGE.ids && !STAGE.ids.includes(a.id)))); if (!STAGE || a.off) continue;
+    const n = STAGE.ids ? STAGE.ids.length : cast.length, k = STAGE.ids ? STAGE.ids.indexOf(a.id) : i++;
+    a.corridor = STAGE.corridors[k % STAGE.corridors.length]; a.roam = null; a.x = STAGE.x[0] + (STAGE.x[1] - STAGE.x[0]) * (k + .5) / n; a.until = Math.min(a.until || 1, .5 + k * .4);
+  }
+}
+// reflection pass (water): rows and walkers flipped about their own ground lines, at half resolution, then laid on the water
+// below the horizon in thin bands with a slow ripple. Reflections sit under everything (they are on the water surface).
+function reflect(c, now, w, back, LAY, roam) {
+  RS = WATER.res || .5; const rw = Math.ceil(W * RS), rh = Math.ceil(H * RS);
+  if (!rcv) { rcv = document.createElement('canvas'); rctx = rcv.getContext('2d'); }
+  if (rcv.width !== rw || rcv.height !== rh) { rcv.width = rw; rcv.height = rh; }
+  rctx.setTransform(1, 0, 0, 1, 0, 0); rctx.clearRect(0, 0, rw, rh); rctx.setTransform(RS, 0, 0, RS, 0, 0);
+  rctx.imageSmoothingEnabled = true; rctx.imageSmoothingQuality = 'low'; ctx = rctx; REFL = true;
+  try {
+    drawClouds(c, true);
+    for (const L of LAY) {
+      if (L.kind === 'row') drawRow(L, c, now, w);
+      else for (const a of cast) { if (a.off || a.corridor !== L.c.i || a.roam) continue; const p = proj(c, a.x, L.z); if (!p) continue; const al = fade(p.d) * safeA(p, a.heightM || S.charHeight); if (!al) continue;
+        ctx.globalAlpha = al; CAST.draw(ctx, a, p.sx, p.sy, p.s, a.heightM || S.charHeight, 1, true); ctx.globalAlpha = 1; }
+    }
+    for (const a of roam) { const p = proj(c, a.x, a.z); if (!p) continue; const al = safeA(p, a.heightM || S.charHeight); if (!al) continue; ctx.globalAlpha = al; CAST.draw(ctx, a, p.sx, p.sy, p.s, a.heightM || S.charHeight, 1, true); ctx.globalAlpha = 1; }
+  } finally { REFL = false; ctx = MAIN; RS = 1; }
+  const hy = Math.floor(clamp(c.horizon, .02, .97) * H), band = 4, amp = WATER.ripple ?? 3, al = WATER.alpha ?? .6, k = rcv.width / W;
+  MAIN.save(); MAIN.globalAlpha = al;
+  for (let y = hy; y < H; y += band) {
+    const depth = (y - hy) / (H - hy), dx = amp * (.3 + depth * 1.7) * Math.sin(y * .09 - now * 1.6) + amp * .5 * Math.sin(y * .023 + now * .7);
+    MAIN.drawImage(rcv, 0, y * k, rcv.width, band * k + 1, dx, y, W, band + .5);
+  }
+  MAIN.restore(); drawn++;
+}
+// ---------- clouds: flat cards from the procedural library (clouds/lib, made by clouds.html, KumoWorks-style) ----------
+// A sky is a few cloud layers. Each layer is a flat plane at a height h (1 = the top of the frame at the nearest row) cut into
+// rows across the wind; row k sits at distance d (1 = nearest). On screen a cloud is h/d above the horizon and 1/d in size,
+// so rows shrink and pack toward the horizon like a real cloud field. Clouds drift along their row with the wind, and the
+// camera's sideways moves shift each one by 1/d (near clouds slide past, far ones barely move). One light for the whole sky.
+// ?clouds=0 off · ?sky=fair|streets|mackerel|cirrus|tower|deck|storm · per act: "clouds": {"sky": "...", "cover": .6} or false
+const sst = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+const SKIES = {
+  fair:     [{ types: ['cumulus'], h: .8, rows: 7, d: [1, 9], k: 1.15, cover: .5, gap: 1.6 }],
+  streets:  [{ types: ['cumulus', 'stratocumulus'], h: .8, rows: 9, d: [1.1, 10], k: 1, cover: .85, gap: 1.15 }],
+  mackerel: [{ types: ['altocumulus'], h: 1, rows: 4, d: [1.05, 3.5], k: 1.3, cover: .6, gap: 1.25, alpha: .85 },
+             { types: ['cumulus'], h: .35, rows: 3, d: [3, 8], k: 1, cover: .35, gap: 2 }],
+  cirrus:   [{ types: ['cirrus', 'wisp'], h: 1, rows: 4, d: [1.1, 4], k: 1.3, cover: .6, gap: 1.3, alpha: .55, noflip: true },
+             { types: ['cumulus'], h: .4, rows: 4, d: [2.5, 9], k: 1, cover: .4, gap: 2 }],
+  tower:    [{ types: ['congestus', 'cumulonimbus'], h: .2, rows: 1, d: [3, 3], k: 2.2, cover: 1, gap: 9, one: true },
+             { types: ['cumulus'], h: .7, rows: 6, d: [1.4, 9], k: 1, cover: .35, gap: 1.9 }],
+  deck:     [{ types: ['stratocumulus'], h: .75, rows: 9, d: [1, 8], k: 1.2, cover: .95, gap: .95 }],
+  broken:   [{ types: ['cumulus', 'congestus'], h: .85, rows: 11, d: [1, 10], k: 1.35, cover: 1, gap: .78 },
+             { types: ['stratocumulus'], h: .5, rows: 4, d: [3, 10], k: 1.2, cover: .9, gap: .9 }],
+  overcast: [{ types: ['stratocumulus', 'stratus'], h: 1, rows: 12, d: [1.12, 9], k: 1.5, cover: 1, gap: .62 },
+             { types: ['stratocumulus', 'cumulus'], h: .55, rows: 6, d: [1.5, 10], k: 1.3, cover: 1, gap: .72 }],
+  holes:    [{ types: ['stratocumulus', 'cumulus', 'congestus'], h: .9, rows: 13, d: [1.02, 10], k: 1.6, cover: 1, gap: .55, holes: -.05 },
+             { types: ['stratocumulus', 'stratus'], h: .6, rows: 6, d: [1.6, 10], k: 1.3, cover: 1, gap: .7, holes: .1 }],
+  looming:  [{ types: ['cirrus', 'wisp'], h: 1, rows: 3, d: [1.2, 4], k: 1.2, cover: .45, gap: 1.6, alpha: .5, noflip: true },
+             { types: ['stratus', 'stratocumulus'], h: .08, rows: 5, d: [3.5, 10], k: 2.3, cover: 1, gap: .4, shade: .82, bolt: true },
+             { types: ['stratocumulus', 'stratus', 'congestus'], h: .1, rows: 4, d: [2.2, 6], k: 2.1, cover: 1, gap: .5, shade: .75, bolt: true },
+             { types: ['cumulonimbus'], h: .08, rows: 2, d: [2.4, 3.4], k: 2.6, cover: .6, gap: 1.8, shade: .7, bolt: true }],
+  storm:    [{ types: ['stratus', 'stratocumulus'], h: .9, rows: 7, d: [1, 7], k: 1.3, cover: 1, gap: .9 },
+             { types: ['cumulonimbus', 'congestus'], h: .15, rows: 2, d: [2.5, 4], k: 1.8, cover: .7, gap: 2.2 }],
+};
+const SKY_ROTA = ['fair', 'holes', 'broken', 'streets', 'overcast', 'mackerel', 'holes', 'cirrus', 'tower', 'deck'];
+// dense skies breathe: cover drifts between nearly closed and broken over a couple of minutes (clouds thicken and dissolve)
+const SKY_PULSE = { looming: [.85, 1, 60], holes: [.8, 1, 100], broken: [.55, 1, 70], overcast: [.5, 1, 90], deck: [.6, 1, 80], storm: [.75, 1, 60] };
+let CLIB = null, CLOUDS = [], CLOUDCFG = null, CLOUDRAW, CSKY = 0; const CIMG = new Map();
+fetch('clouds/lib/index.json', { cache: 'no-cache' }).then(r => r.ok ? r.json() : null).then(d => { CLIB = d && d.clouds; cloudsInit(CLOUDRAW); }).catch(() => {});
+function cloudImg(e) { let img = CIMG.get(e.file); if (!img) { img = new Image(); img.src = 'clouds/lib/' + e.file; CIMG.set(e.file, img); } return img; }
+function cloudsInit(cfg) {
+  CLOUDRAW = cfg; CLOUDS = []; const qn = Q.get('clouds');
+  CLOUDCFG = cfg === false || qn === '0' ? null : Object.assign({ sky: Q.get('sky') || (STORM ? 'storm' : SKY_ROTA[CSKY++ % SKY_ROTA.length]), cover: 1, speed: 1 }, cfg || {});
+  if (!CLOUDCFG || !CLIB || !W) return;
+  // one light for the whole sky, from where the sun is at the start of the act
+  const sun = dayLight(0); let light = 'top';
+  if (sun && sun.e > -.1 && sun.e < .6) light = W * (.08 + .84 * ((sun.u + .75) % 1)) < W / 2 ? 'left' : 'right';
+  const K = H / 1080, span = W * 1.5, hp = [Math.random() * 6, Math.random() * 6, Math.random() * 6];
+  for (const [li, L] of (SKIES[CLOUDCFG.sky] || SKIES.fair).entries()) {
+    let pool = CLIB.filter(e => L.types.includes(e.type) && e.light === light); if (!pool.length) pool = CLIB.filter(e => L.types.includes(e.type));
+    if (!pool.length) continue;
+    const avgW = pool.reduce((a, e) => a + e.w, 0) / pool.length, step = avgW * L.k * K * L.gap;   // spacing along a row, in near-row px (same on every row in world terms)
+    for (let r = 0; r < L.rows; r++) {
+      const u = L.rows > 1 ? r / (L.rows - 1) : 0, d = L.d[0] * Math.pow(L.d[1] / L.d[0], u) * (1 + (Math.random() - .5) * .12);
+      const len = Math.max(step, Math.ceil(span * d / step) * step), n = L.one ? 1 : Math.round(len / step), off = Math.random() * step;
+      for (let i = 0; i < n; i++) {
+        if (Math.random() > L.cover * CLOUDCFG.cover) continue;
+        if (L.holes != null) { const X = off + i * step, m = Math.sin(X / W * 2.1 + hp[0]) * Math.sin(d * 1.3 + hp[1]) + .6 * Math.sin(X / W * 4.7 + d * .8 + hp[2]); if (m < L.holes) continue; }
+        const e = pool[Math.floor(Math.random() * pool.length)];
+        CLOUDS.push({ e, img: cloudImg(e), d, life: Math.random(), fade: 1, shade: L.shade || 0, bolt: !!L.bolt, h: L.h * (1 + (Math.random() - .5) * .1), k: L.k * K * (.85 + Math.random() * .3), len: L.one ? span * d : len,
+          X: L.one ? (Math.random() - .5) * W * .6 * d : off + i * step + (Math.random() - .5) * step * .35, li, alpha: L.alpha || 1, flip: !L.noflip && Math.random() < .5 });
+      }
+    }
+  }
+  CLOUDS.sort((p, q) => q.d - p.d || p.li - q.li);   // far first
+}
+function cloudsStep(c, dt) {
+  if (!CLOUDS.length) return;
+  const P = CLOUDCFG.pulse !== undefined ? CLOUDCFG.pulse : SKY_PULSE[CLOUDCFG.sky], cov = P ? P[0] + (P[1] - P[0]) * (.5 + .5 * Math.sin(performance.now() / 1000 * 2 * Math.PI / P[2])) : 1;
+  for (const cl of CLOUDS) cl.fade = sst(cl.life - .12, cl.life, cov * 1.12); const v = Math.sign(S.wind.dirX || 1) * CLOUDCFG.speed * (.25 + windNow) * 22 * H / 1080;
+  for (const cl of CLOUDS) cl.X += v * dt;   // world drift: on screen it is v/d, so far rows crawl
+}
+// storm layers: darker, bluish copies of the cards (made once per image); lightning briefly shows the white card from inside
+const CDARK = new Map(); let boltT = 0, boltOn = 0, boltX = 0;
+function darkImg(img, sh) { const key = img.src + sh; let d = CDARK.get(key); if (d) return d; if (!img.complete || !img.naturalWidth) return img;
+  d = document.createElement('canvas'); d.width = img.naturalWidth; d.height = img.naturalHeight; const g = d.getContext('2d'); g.drawImage(img, 0, 0);
+  g.globalCompositeOperation = 'source-atop'; g.fillStyle = `rgba(52,60,84,${sh})`; g.fillRect(0, 0, d.width, d.height); CDARK.set(key, d); return d; }
+function drawClouds(c, refl) {
+  if (!CLOUDS.length) return;
+  if (!refl) { const nowS = performance.now() / 1000; if (nowS > boltT) { boltT = nowS + 3 + Math.random() * 7; boltOn = nowS + .09 + Math.random() * .12; boltX = Math.random() * W; } }
+  const flash = performance.now() / 1000 < boltOn; const hy = clamp(c.horizon, .02, .97) * H, cam = (c.x || 0) * H * .07, back = (c.b || 1) < 0;
+  ctx.save(); if (refl) { ctx.translate(0, 2 * hy); ctx.scale(1, -1); }
+  if (CLOUDCFG && CLOUDCFG.sky === 'looming') {   // the air itself darkens toward the storm; lightning lights it from inside
+    const gg = ctx.createLinearGradient(0, hy * .45, 0, hy); gg.addColorStop(0, 'rgba(48,56,78,0)'); gg.addColorStop(1, 'rgba(48,56,78,.6)');
+    ctx.fillStyle = gg; ctx.fillRect(0, hy * .45, W, hy * .55);
+    if (flash) { const fg = ctx.createRadialGradient(boltX, hy * .85, 0, boltX, hy * .85, W * .3); fg.addColorStop(0, 'rgba(235,240,255,.45)'); fg.addColorStop(1, 'rgba(235,240,255,0)');
+      ctx.fillStyle = fg; ctx.fillRect(0, 0, W, hy); } }
+  for (const cl of CLOUDS) { if (!cl.img.complete || !cl.img.naturalWidth) continue;
+    const s = cl.k / cl.d, w = cl.e.w * s, h = cl.e.h * s, rel = ((cl.X - cam) % cl.len + cl.len * 1.5) % cl.len - cl.len / 2;
+    let x = W / 2 + rel / cl.d; if (back) x = W - x;
+    const y = hy - hy * .98 * cl.h / cl.d;
+    if (!refl) { cl.sx = x; cl.sy = y; cl.sw = w; cl.sh = h; cl.rel = rel; }
+    if (cl.fade < .02) continue;
+    if (x + w / 2 < 0 || x - w / 2 > W || y - h > hy || w < 6) continue;
+    ctx.globalAlpha = cl.alpha * cl.fade * clamp(1.15 - .1 * cl.d, .35, 1) * (refl ? .8 : 1);   // haze toward the horizon
+    const im = cl.shade && !(flash && cl.bolt && Math.abs(x - boltX) < W * .25) ? darkImg(cl.img, cl.shade) : cl.img;
+    if (cl.flip) { ctx.save(); ctx.translate(x, 0); ctx.scale(-1, 1); ctx.drawImage(im, -w / 2, y - h, w, h); ctx.restore(); }
+    else ctx.drawImage(im, x - w / 2, y - h, w, h); }
+  ctx.restore(); ctx.globalAlpha = 1;
+}
+// ---------- cloud shadows on the meadow ----------
+// Each ground point asks: seen from here, is the sun behind a cloud? Moving the viewpoint by dX metres shifts a cloud at depth d
+// by dX*H*.07/d px (the same parallax the camera uses), and moving toward the sun by dZ looks at a lower part of it. So the
+// shadow on the ground has the clouds' own outlines, sweeps with the wind, and the ground under the camera goes dark exactly
+// when a cloud crosses the sun on screen. Sampled on a small grid; on screen it is a multiply layer composited by the GPU
+// (like the day tint), recordings draw it into the canvas. ?cshadow=0 turns it off.
+const CSH = Q.get('cshadow') !== '0', cshEl = document.getElementById('cshade'), csx = cshEl.getContext('2d'), CSW = 96, CSHH = 54;
+let cshOn = false, cshF = 0; const CSA = new Float32Array(CSW * CSHH), CSB = new Float32Array(CSW * CSHH), CSL = new Float32Array(CSW * CSHH), CSG = new Float32Array(CSW * CSHH), CSG2 = new Float32Array(CSW * CSHH); const cshImg = csx.createImageData(CSW, CSHH); cshEl.width = CSW; cshEl.height = CSHH;
+function cloudAlphaMap(img) {
+  if (img._a !== undefined) return img._a; if (!img.complete || !img.naturalWidth) return null;
+  const w = Math.max(1, img.naturalWidth >> 2), h = Math.max(1, img.naturalHeight >> 2), c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d'); g.drawImage(img, 0, 0, w, h); const d = g.getImageData(0, 0, w, h).data, a = new Uint8Array(w * h);
+  for (let i = 0; i < a.length; i++) a[i] = d[i * 4 + 3]; return img._a = { w, h, a };
+}
+const CSH_W = { cirrus: .25, wisp: .5, cirrocumulus: .35, stratus: .8, altocumulus: .6 };
+function cloudShadows(c, sun, t) {
+  const off = !CSH || !CLOUDS.length || (sun && (sun.e < .03 || sun.night > .3));
+  if (off) { if (cshOn) { cshEl.style.display = 'none'; cshOn = false; } if (raysOn) { raysEl.style.display = 'none'; raysOn = false; } return; }
+  const REC = !!Q.get('rec'), ph = cshF++ & 1;   // shadows and shafts update on alternate frames (each every 2nd frame); recordings do both every frame
+  const hy = clamp(c.horizon, .02, .97) * H, F = c.focal * H, b = c.b || 1, k = H * .07;
+  const sx0 = sun ? W * (.08 + .84 * ((sun.u + .75) % 1)) : W * .5, sy0 = sun ? hy - sun.e * H * .32 : hy * .35;
+  const str = .85 * (sun ? clamp(sun.e / .15, 0, 1) * (1 - sun.night) : .8), o = cshImg.data;
+  const cl = CLOUDS.filter(q => q.sw && q.fade > .02 && cloudAlphaMap(q.img));
+  if (!REC && ph === 1) { sunRays(c, sun, cl, sx0, sy0, hy); return; }
+  // footprints: every cloud drops its outline on the ground. The cloud plane maps to the meadow (row distance d -> metres ahead,
+  // X -> metres across, same scale as the sky parallax), pushed away from the sun.
+  const offX = -(sx0 / W - .5) * 10, offZ = -4 - 6 * (1 - clamp((sun ? sun.e : .5) / .6, 0, 1));
+  const fp = cl.filter(q => (CSH_W[q.e.type] ?? 1) > .3).map(q => { const ww = q.sw * q.d / k, wd = Math.max(ww * .45, q.sh * q.d / k * 1.2);
+    return { q, x: (b > 0 ? q.rel : -q.rel) / k + offX, z: 3 + (q.d - 1) * 14 + offZ, ww, wd, wt: (CSH_W[q.e.type] ?? 1) * q.alpha * q.fade }; });
+  for (let j = 0; j < CSHH; j++) { const sy = (j + .5) / CSHH * H, below = sy - hy;
+    if (below < 2) { CSA.fill(0, j * CSW, (j + 1) * CSW); continue; }
+    const dR = F * c.camH / below, zR = dR - 2;   // per row: keep only the clouds / footprints this row can touch
+    const rcl = cl.filter(q => { const py = sy0 - zR * k * .45 / q.d - (q.sy - q.sh); return py >= 0 && py < q.sh; }), rfp = fp.filter(f => { const v = (zR - f.z) / f.wd + .5; return v >= 0 && v < 1; });
+    for (let i = 0; i < CSW; i++) {
+      const d = F * c.camH / below, dX = (((i + .5) / CSW * W) - W / 2) * d / F, dZ = d - 2;   // ground point relative to the camera
+      let lit = 1;
+      // 1. the sun line: is the sun hidden, seen from this ground point? (the foreground dims when a cloud crosses the sun)
+      for (const q of rcl) { const px = sx0 + dX * k * b / q.d - (q.sx - q.sw / 2), py = sy0 - dZ * k * .45 / q.d - (q.sy - q.sh);
+        if (px < 0 || py < 0 || px >= q.sw || py >= q.sh) continue;
+        const A = q.img._a, u = q.flip ? 1 - px / q.sw : px / q.sw, ai = A.a[Math.min(A.h - 1, py / q.sh * A.h | 0) * A.w + Math.min(A.w - 1, u * A.w | 0)];
+        lit *= 1 - ai / 255 * (CSH_W[q.e.type] ?? 1) * q.alpha * q.fade; if (lit < .05) break; }
+      // 2. footprints of the whole sky
+      for (const f of rfp) { if (lit < .05) break; const u = (dX - f.x) / f.ww + .5, v = (dZ - f.z) / f.wd + .5; if (u < 0 || v < 0 || u >= 1 || v >= 1) continue;
+        const A = f.q.img._a, uu = f.q.flip ? 1 - u : u, ai = A.a[Math.min(A.h - 1, v * A.h | 0) * A.w + Math.min(A.w - 1, uu * A.w | 0)];
+        lit *= 1 - ai / 255 * f.wt * .85; }
+      const a = (1 - lit) * str * clamp(1.15 - d / 900, .6, 1);   // carried all the way to the horizon, a touch lighter far off (haze)
+      CSA[j * CSW + i] = a; } }
+  // soften: the blur grows toward the camera (near shadows get wide penumbras, no blocky steps); horizontal then vertical
+  for (let j = 0; j < CSHH; j++) { const r = 1 + Math.round(5 * (j / CSHH) ** 2);
+    for (let i = 0; i < CSW; i++) { let acc = 0; for (let q = -r; q <= r; q++) acc += CSA[j * CSW + Math.min(CSW - 1, Math.max(0, i + q))]; CSB[j * CSW + i] = acc / (2 * r + 1); } }
+  for (let j = 0; j < CSHH; j++) { const r = 1 + Math.round(4 * (j / CSHH) ** 2), sky = (j + .5) / CSHH * H - hy < 2;
+    for (let i = 0; i < CSW; i++) { let acc = 0, n = 0; if (!sky) for (let q = Math.max(0, j - r); q <= Math.min(CSHH - 1, j + r); q++) { acc += CSB[q * CSW + i]; n++; }
+      const p = (j * CSW + i) * 4, al = n ? acc / n : 0; o[p] = 58; o[p + 1] = 72; o[p + 2] = 118; o[p + 3] = 255 * al; CSL[j * CSW + i] = n ? 1 - al / Math.max(.05, str) : 0; } }
+  csx.putImageData(cshImg, 0, 0);
+  if (Q.get('rec')) { MAIN.save(); MAIN.globalCompositeOperation = 'multiply'; MAIN.imageSmoothingEnabled = true; MAIN.drawImage(cshEl, 0, 0, W, H); MAIN.restore(); }
+  else if (!cshOn) { cshEl.style.display = 'block'; cshOn = true; }
+  if (REC) sunRays(c, sun, cl, sx0, sy0, hy);
+}
+// ---------- light shafts (crepuscular rays) + halo ----------
+// Screen-space god rays: an openness buffer (1 where the sky shows between clouds, 0 behind clouds and below the horizon) is
+// blurred along the line to the sun, so light streams out of every gap in the clouds, away from the sun and down over the meadow
+// in long diagonal beams. Clear skies give no beams (they are scaled by how broken the sky is). A soft halo blooms round the sun
+// when cloud edges sit on it. GPU 'screen' layer on screen, in-canvas for recordings. ?rays=0 off.
+const RAYS = Q.get('rays') !== '0', raysEl = document.getElementById('rays'), rcx = raysEl.getContext('2d'), RW = 128, RH = 72;
+let raysOn = false; raysEl.width = RW; raysEl.height = RH; const raysImg = rcx.createImageData(RW, RH), OPEN = new Float32Array(RW * RH);
+function transAt(px, py, cl) { let t = 1;
+  for (const q of cl) { const x = px - (q.sx - q.sw / 2), y = py - (q.sy - q.sh); if (x < 0 || y < 0 || x >= q.sw || y >= q.sh) continue;
+    const A = q.img._a, u = q.flip ? 1 - x / q.sw : x / q.sw; t *= 1 - A.a[Math.min(A.h - 1, y / q.sh * A.h | 0) * A.w + Math.min(A.w - 1, u * A.w | 0)] / 255 * q.alpha * q.fade; if (t < .03) break; }
+  return t; }
+function sunRays(c, sun, cl, sx0, sy0, hy) {
+  if (!RAYS || !sun || sun.e < .03) { if (raysOn) { raysEl.style.display = 'none'; raysOn = false; } return; }
+  let open = 0, n = 0; const hj = Math.min(RH, Math.ceil(hy / H * RH));
+  for (let j = 0; j < RH; j++) { if (j >= hj) { OPEN.fill(0, j * RW, (j + 1) * RW); continue; } const py = (j + .5) / RH * H, rc = cl.filter(q => py >= q.sy - q.sh && py < q.sy);
+    for (let i = 0; i < RW; i++) { const v = transAt((i + .5) / RW * W, py, rc); OPEN[j * RW + i] = v; open += v; n++; } }
+  open = n ? open / n : 1;
+  const broken = clamp((1 - open) * 2.2, 0, 1) * clamp(open * 5, 0, 1);   // needs clouds AND gaps
+  const core = transAt(sx0, sy0, cl), halo = clamp(1 - Math.abs(core - .5) * 2, 0, 1) * .7 + (1 - core) * .2;
+  const day = clamp(sun.e / .12, 0, 1) * (1 - sun.night), warm = sun.warm, col = [255, 236 - 40 * warm, 196 - 70 * warm], o = raysImg.data;
+  // bloom: sunlit ground (gaps between cloud shadows) glows and the glow bleeds over the shadow edges; sky gaps glow too
+  for (let j = 0; j < CSHH; j++) for (let i = 0; i < CSW; i++) { let a = 0; for (let q = -4; q <= 4; q++) a += CSL[j * CSW + Math.min(CSW - 1, Math.max(0, i + q))]; CSG2[j * CSW + i] = a / 9; }
+  for (let j = 0; j < CSHH; j++) for (let i = 0; i < CSW; i++) { let a = 0; for (let q = -3; q <= 3; q++) a += CSG2[Math.min(CSHH - 1, Math.max(0, j + q)) * CSW + i]; CSG[j * CSW + i] = a / 7; }
+  const si = sx0 / W * RW, sj = sy0 / H * RH, NS = 18, glowK = .8 * clamp((1 - open) * 2.5, 0, 1);
+  for (let j = 0; j < RH; j++) for (let i = 0; i < RW; i++) { const p = (j * RW + i) * 4, di = (si - i) / NS * .9, dj = (sj - j) / NS * .9; let x = i, y = j, acc = 0, wt = 1;
+    for (let s = 0; s < NS; s++) { x += di; y += dj; const xi = x | 0, yj = y | 0; if (xi >= 0 && yj >= 0 && xi < RW && yj < RH) acc += OPEN[yj * RW + xi] * wt; wt *= .946; }
+    const r = Math.hypot((i - si) / RW * W, (j - sj) / RH * H), shaft = acc / NS * broken * .9 * Math.exp(-r / (H * 1.1)), hl = Math.exp(-r / (H * .14)) * halo * .8 + Math.exp(-r / (H * .05)) * core * .25;
+    let glow; if (j >= hj) { const gx = Math.min(CSW - 1, i / RW * CSW | 0), gy = Math.min(CSHH - 1, j / RH * CSHH | 0); glow = CSG[gy * CSW + gx] ** 1.5 * glowK; }
+    else { let a = 0; for (let q = -3; q <= 3; q += 1.5) a += OPEN[Math.min(RH - 1, Math.max(0, j + q | 0)) * RW + Math.min(RW - 1, Math.max(0, i + q | 0))]; glow = (a / 5) * glowK * .45; }
+    o[p] = col[0]; o[p + 1] = col[1]; o[p + 2] = col[2]; o[p + 3] = 255 * clamp((shaft + hl + glow) * day, 0, .85); }
+  rcx.putImageData(raysImg, 0, 0);
+  if (Q.get('rec')) { MAIN.save(); MAIN.globalCompositeOperation = 'screen'; MAIN.imageSmoothingEnabled = true; MAIN.drawImage(raysEl, 0, 0, W, H); MAIN.restore(); }
+  else if (!raysOn) { raysEl.style.display = 'block'; raysOn = true; }
+}
+// ---------- sun flare: flat, cel-shaded (bold graphic shapes, hard edges, pastel tints) ----------
+// A crisp two-tone sun disc, a slowly turning starburst of tapered spikes, and a chain of flat discs and rings along the line
+// from the sun through the frame centre. Everything scales with how much of the sun is visible (clouds cover it, it fades)
+// and with its height (no flare at night or below the horizon). ?flare=0 off.
+const FLARE = Q.get('flare') !== '0';
+const GHOSTS = [[.35, .045, '#bff3ff', .2, 0], [.55, .02, '#fff2c0', .26, 0], [.8, .07, '#d8c8ff', .12, 1], [1.05, .03, '#c8ffd6', .18, 0], [1.3, .11, '#ffd9c2', .09, 1], [1.55, .05, '#bfe0ff', .14, 0], [1.85, .016, '#ffffff', .3, 0]];
+let flareVis = 0;
+function drawFlare(c, sun, now) {
+  if (!FLARE || !sun || sun.e < .02 || sun.night > .3) { flareVis = 0; return; }
+  const hy = clamp(c.horizon, .02, .97) * H, sx = W * (.08 + .84 * ((sun.u + .75) % 1)), sy = hy - sun.e * H * .32;
+  if (sx < -W * .1 || sx > W * 1.1 || sy < -H * .1) return;
+  const cl = CLOUDS.filter(q => q.sw && q.fade > .02 && q.img._a);
+  let v = 0; for (const [ox, oy] of [[0, 0], [.6, 0], [-.6, 0], [0, .6], [0, -.6]]) v += transAt(sx + ox * H * .02, sy + oy * H * .02, cl) / 5;   // how much of the disc shows
+  flareVis += (v * clamp(sun.e / .1, 0, 1) - flareVis) * .15;   // eases, so a passing cloud dims it smoothly
+  const V = flareVis * (1 - .85 * rainWet); if (V < .02) return;   // rain: the sun hides behind the rain veil
+  const g = ctx, U = H, warm = sun.warm;
+  g.save(); g.globalCompositeOperation = 'lighter';
+  // starburst: 12 spikes, long/short alternating, turning slowly
+  const rot = now * .05; g.fillStyle = warm > .5 ? '#ffd49a' : '#fff6d8';
+  for (let i = 0; i < 12; i++) { const a = rot + i * Math.PI / 6, L = U * (i % 2 ? .13 : .24) * (.7 + .3 * V), wdt = U * .006;
+    g.globalAlpha = .32 * V; g.beginPath(); g.moveTo(sx + Math.cos(a + Math.PI / 2) * wdt, sy + Math.sin(a + Math.PI / 2) * wdt); g.lineTo(sx + Math.cos(a) * L, sy + Math.sin(a) * L); g.lineTo(sx + Math.cos(a - Math.PI / 2) * wdt, sy + Math.sin(a - Math.PI / 2) * wdt); g.closePath(); g.fill(); }
+  // two-tone disc: flat outer ring, crisp white core
+  g.globalAlpha = .35 * V; g.fillStyle = warm > .5 ? '#ffb86b' : '#fff0b0'; g.beginPath(); g.arc(sx, sy, U * .034, 0, 7); g.fill();
+  g.globalAlpha = .9 * V; g.fillStyle = '#ffffff'; g.beginPath(); g.arc(sx, sy, U * .02, 0, 7); g.fill();
+  // ghosts along the axis through the centre
+  const ax = W / 2 - sx, ay = H / 2 - sy;
+  for (const [t, r, col, al, ring] of GHOSTS) { const x = sx + ax * t, y = sy + ay * t; g.globalAlpha = al * V;
+    if (ring) { g.strokeStyle = col; g.lineWidth = U * .006; g.beginPath(); g.arc(x, y, U * r, 0, 7); g.stroke(); }
+    else { g.fillStyle = col; g.beginPath(); g.arc(x, y, U * r, 0, 7); g.fill(); } }
+  g.restore();
+}
+let t0 = performance.now(), last = t0, fc = 0, fT = t0;
+// HDR grade: more contrast and colour, a touch brighter highlights. ?hdr=0 off, ?hdr=1.3 stronger.
+const HDRK = Q.get('hdr') === '0' ? 0 : +(Q.get('hdr') || 1), HDR = HDRK ? `contrast(${(1 + .14 * HDRK).toFixed(3)}) saturate(${(1 + .2 * HDRK).toFixed(3)}) brightness(${(1 + .03 * HDRK).toFixed(3)})` : '';
+let hdrCv = null; if (HDR && !Q.get('rec')) cv.style.filter = HDR;
+function frame() {
+  const nowMs = performance.now(), now = nowMs / 1000, dt = Math.min(.05, (nowMs - last) / 1000), t = (nowMs - t0) / 1000; last = nowMs;
+  const c = camAt(t, dt), w = windNow = windAt(t);
+  fc++; FC++; if (nowMs - fT > 1000) { fps = fc * 1000 / (nowMs - fT); fc = 0; fT = nowMs; }
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = SMOOTH; drawn = 0;
+  const p0 = performance.now(); bg(c); const pg0 = performance.now(); drawGround(c); drawGrassFringe(c); const pg1 = performance.now(); const sun = dayLight(t); if (sun) drawSun(c, sun); cloudsStep(c, dt); drawClouds(c, false); const p1 = performance.now(); let pr = 0, pw = 0;
+  VIEWB = c.b || 1; if (!CLASSIC && petals.length) { petalsStep(t, dt, w); petalI = 0; } lastC = c; rainStep(c, t, dt, w);
+  for (const a of cast) { if (a.off) continue; const k = S.corridors[a.corridor]; if (k) CAST.step(a, dt, a.heightM || S.charHeight, STAGE ? STAGE.x[0] : k.x[0], STAGE ? STAGE.x[1] : k.x[1]); }   // walkers move once per frame
+  const roam = cast.filter(a => a.roam && !a.off).sort((p, q) => ((c.b || 1) < 0 ? p.z - q.z : q.z - p.z)); let ri = 0;
+  const drawRoam = zMin => { for (; ri < roam.length && ((c.b || 1) < 0 ? roam[ri].z <= zMin : roam[ri].z >= zMin); ri++) { const a = roam[ri], p = proj(c, a.x, a.z); if (!p) continue;
+    const al = fade(p.d) * safeA(p, a.heightM || S.charHeight); if (!al) continue; drawn++; a.viewFlip = (c.b || 1) < 0; ctx.globalAlpha = al; ctx.imageSmoothingQuality = 'high'; CAST.draw(ctx, a, p.sx, p.sy, p.s, a.heightM || S.charHeight, 1, REFL); ctx.imageSmoothingQuality = SMOOTH; ctx.globalAlpha = 1; } };
+  const back = (c.b || 1) < 0, LAY = back ? layersBack || (layersBack = layers.slice().reverse()) : layers;
+  if (WATER) reflect(c, now, w, back, LAY, roam);
+  for (const L of LAY) { const q0 = performance.now(); drawRoam(L.z); if (petals.length && !CLASSIC) drawPetals(c, L.z, w); if (!REFL) drawRain(c, L.z, t);
+    if (L.kind === 'row') drawRow(L, c, now, w);
+    else for (const a of cast) { if (a.off || a.corridor !== L.c.i || a.roam) continue;
+      const p = proj(c, a.x, L.z); if (!p) continue; const al = fade(p.d) * safeA(p, a.heightM || S.charHeight); if (!al || p.s * (a.heightM || S.charHeight) < 3) continue; drawn++;
+      a.viewFlip = back; ctx.globalAlpha = al; ctx.imageSmoothingQuality = 'high'; CAST.draw(ctx, a, p.sx, p.sy, p.s, a.heightM || S.charHeight, 1, REFL); ctx.imageSmoothingQuality = SMOOTH; ctx.globalAlpha = 1;
+    }
+    if (L.kind === 'row') pr += performance.now() - q0; else pw += performance.now() - q0;
+  }
+  drawRoam(back ? 1e9 : -1e9); if (petals.length && !CLASSIC) drawPetals(c, back ? 1e9 : -1e9, w); rainGrade(); drawRain(c, back ? 1e9 : -1e9, t);
+  if (c.turn != null && c.turn < .45) { ctx.fillStyle = `rgba(0,0,0,${(1 - c.turn / .45).toFixed(3)})`; ctx.fillRect(0, 0, W, H); }   // dip at the turn
+  const ps0 = performance.now(); cloudShadows(c, sun, t); const ps1 = performance.now();
+  drawFlare(c, sun, now);
+  if (sun && (sun.warm > .02 || sun.night > .02 || sun.am > .05 || sun.pm > .05)) dayTint(sun); else noTint();
+  if (PROF) { const p2 = performance.now(), gap = nowMs - lastFrameMs; lastFrameMs = nowMs; prof.n++; prof.bg += p1 - p0; prof.rows += pr; prof.walk += pw; prof.all += p2 - p0; prof.gap += gap; prof.gnd = (prof.gnd || 0) + pg1 - pg0; prof.sky = (prof.sky || 0) + ps1 - ps0;
+    if (prof.n >= 30) { profText = `js ${(prof.all / prof.n).toFixed(1)}ms (bg ${(prof.bg / prof.n).toFixed(1)} rows ${(prof.rows / prof.n).toFixed(1)} walk ${(prof.walk / prof.n).toFixed(1)} gnd ${(prof.gnd / prof.n).toFixed(1)} shad ${(prof.sky / prof.n).toFixed(1)}) / frame ${(prof.gap / prof.n).toFixed(1)}ms`; prof = { n: 0, bg: 0, rows: 0, walk: 0, all: 0, gap: 0 }; } }   // neutral midday light: skip the full-screen multiply
+  if (overlay && SCALE === 1) drawOverlay(c);
+  if (BENCH) benchTick(t);
+  if (Q.get('rec') || EMBED) cap.style.display = 'none';
+  const nW = layers.reduce((a, l) => a + (l.walkers ? l.walkers.length : 0), 0);
+  cap.textContent = [FIELD && FIELD.name, c.name, `wind ${w.toFixed(2)}`, sun && sun.clock, `${fps.toFixed(0)} fps`, `${S.rows.length} rows`, `${nW} walkers`, `${drawn} cards`, BENCH && benchText, PROF && profText].filter(Boolean).join('  ·  ') + (Q.get('fps') ? ` · ${fps.toFixed(1)} fps` : '');
+  if (!windManual && document.activeElement !== slider) { slider.value = w; wv.textContent = w.toFixed(2); }
+  panel.style.display = overlay || Q.get('panel') ? 'block' : 'none';
+  if (HDR && Q.get('rec')) { if (!hdrCv) { hdrCv = document.createElement('canvas'); } if (hdrCv.width !== W || hdrCv.height !== H) { hdrCv.width = W; hdrCv.height = H; } hdrCv.getContext('2d').drawImage(cv, 0, 0); MAIN.save(); MAIN.filter = HDR; MAIN.drawImage(hdrCv, 0, 0); MAIN.restore(); }
+  requestAnimationFrame(frame);
+}
+function drawOverlay(c) {
+  const hy = c.horizon * H, vx = W / 2;
+  ctx.font = '11px system-ui'; ctx.textBaseline = 'bottom'; ctx.lineWidth = 1;
+  ctx.strokeStyle = '#ffffffaa'; ctx.beginPath(); ctx.moveTo(0, hy); ctx.lineTo(W, hy); ctx.stroke();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(vx, hy, 5, 0, 7); ctx.fill(); ctx.fillText('vanishing point', vx + 8, hy - 3);
+  ctx.strokeStyle = '#ffffff40';
+  for (let x = -40; x <= 40; x += 2) { const a = proj(c, x + Math.round(c.x / 2) * 2, c.z + 1); if (!a) continue; ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.lineTo(vx, hy); ctx.stroke(); }
+  for (const L of layers) {
+    if (L.kind === 'row') {
+      const r = L.r, a = proj(c, r.x[0], r.z), b = proj(c, r.x[1], r.z); if (!a || a.sy > H) continue;
+      const col = L.mode === 'strip' ? '#6bc5ff' : '#ffd34d';
+      ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.lineTo(b.sx, b.sy); ctx.stroke(); ctx.lineWidth = 1;
+      const cw = r.cell * a.s, every = cw > 40 ? 1 : cw > 14 ? 5 : 10;
+      for (let j = 0; j <= L.cells.length; j++) {
+        const p = proj(c, r.x[0] + j * r.cell, r.z); if (p.sx < -10 || p.sx > W + 10) continue;
+        if (cw > 5) { ctx.beginPath(); ctx.moveTo(p.sx, p.sy - 3); ctx.lineTo(p.sx, p.sy + 3); ctx.stroke(); }
+        if (j % every === 0 && j < L.cells.length) { ctx.fillStyle = '#e8ffd0'; ctx.fillText(`${r.i}:${j}`, p.sx + 2, p.sy + 13); }
+      }
+      ctx.fillStyle = '#000b'; ctx.fillRect(W - 290, a.sy - 14, 290, 14); ctx.fillStyle = col;
+      ctx.fillText(`${L.mode} · row ${r.backdrop ? 'backdrop ' : ''}${r.i} · z ${r.z}m · d ${(r.z - c.z).toFixed(1)} · ${r.species} · ${L.cells.length} cells`, W - 286, a.sy - 2);
+    } else {
+      const k = L.c, a = proj(c, k.x[0], k.z), b = proj(c, k.x[1], k.z); if (!a || a.sy > H) continue;
+      ctx.strokeStyle = '#ff3b8b'; ctx.setLineDash([8, 5]); ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.lineTo(b.sx, b.sy); ctx.stroke(); ctx.setLineDash([]);
+      const n0 = Math.ceil(k.x[0] / k.slot), n1 = Math.floor(k.x[1] / k.slot), sw = k.slot * a.s, every = sw > 50 ? 1 : sw > 20 ? 2 : 5;
+      for (let j = n0; j <= n1; j++) {
+        const p = proj(c, j * k.slot, k.z); if (p.sx < -10 || p.sx > W + 10) continue;
+        ctx.fillStyle = '#ff3b8b'; ctx.beginPath(); ctx.arc(p.sx, p.sy, 2.5, 0, 7); ctx.fill();
+        if (j % every === 0) { ctx.fillStyle = '#fff'; ctx.fillText(`${k.i}.${j}`, p.sx + 3, p.sy - 3); }
+      }
+      ctx.fillStyle = '#000b'; ctx.fillRect(0, a.sy - 14, 165, 14); ctx.fillStyle = '#fff';
+      ctx.fillText(`corridor ${k.i} · z ${k.z}m · rows ${k.between.join('/')}`, 4, a.sy - 2);
+    }
+  }
+}
+const EMBED = !!Q.get('embed');   // ?embed=1: website header (no status bar, no taps, no fullscreen)
+if (EMBED) cap.style.display = 'none';
+addEventListener('click', e => { if (EMBED) return; if (panel.contains(e.target)) return; if (!document.fullscreenElement && !fsAsked) { fsAsked = true; document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {}); return; } overlay = !overlay; });
+slider.addEventListener('input', () => { windManual = true; wind = +slider.value; wv.textContent = wind.toFixed(2); });
+let rz = 0; addEventListener('resize', () => { resize(); clearTimeout(rz); rz = setTimeout(() => S && bake(), 400); });
+window.LANES = { get layers() { return layers; }, get cast() { return cast; }, get fps() { return fps; }, get wind() { return windNow; },
+  setWind: v => { windManual = v != null; wind = v == null ? wind : clamp(+v, 0, S.wind.storm.max); }, setCam: n => { CAM = n; }, toggle: () => overlay = !overlay, camAt };
+resize();
+Promise.all([TUFT.load(), fetch(SCENE_FILE).then(r => r.json()), CAST.load('scene/cast.json'), fetch('scene/elite.json', { cache: 'no-cache' }).then(r => r.ok ? r.json() : null).catch(() => null)]).then(([, s, c, el]) => {
+  ELITE_FILE = el;
+  if (Q.get('exportElite')) { let st = {}; try { st = JSON.parse(localStorage.getItem('improvplant.evo')) || {}; } catch {} fetch((Q.get('rx') || 'http://127.0.0.1:8813') + '/put?file=elite.json', { method: 'POST', body: JSON.stringify({ elite: st.elite || {}, round: st.round }) }); }
+  if (SHOW && SHOW.acts[actI].camDef) s.presets.act = SHOW.acts[actI].camDef;
+  // Pedro, 13 Dec: more crowd. ?crowd=N copies of each character (default 2): own corridor, side, start, pace (x0.8-1.25) and height (x0.94-1.06);
+  // the copies schedule their own clips, so the same character is never in step with itself. Staged acts show the originals only.
+  { const N = Math.max(1, Math.min(4, +(Q.get('crowd') || 2))), base = c.slice(), rr = (a, b) => a + Math.random() * (b - a);
+    for (let k = 1; k < N; k++) for (const a0 of base) c.push({ ...a0, clone: k, corridor: (Math.random() * 9) | 0, home: null, slot: rr(-8, 8), dir: Math.random() < .5 ? 1 : -1, speedMul: (a0.speedMul || 1) * rr(.8, 1.25), heightM: (a0.heightM || 1.6) * rr(.94, 1.06), f: Math.random() * 12,
+      cur: null, curKey: 'base', next: null, mode: 'travel', clock: 0, until: rr(.5, 8), roam: null, cache: new Map() }); }
+  S = s; cast = c; wind = Q.has('wind') ? clamp(+Q.get('wind'), 0, S.wind.storm.max) : S.wind.default; buildScene(); bake(); petalsInit(); t0 = performance.now(); frame();
+  if (Q.get('rec')) setTimeout(record, 1500 + 1000 * (+Q.get('recwait') || 0));   // recwait: let walkers settle into their dances first
+  if (SHOW) { CAST.setInPlace(SHOW.acts[actI].inPlace != null ? SHOW.acts[actI].inPlace : .55); CAST.setParty(SHOW.acts[actI].party, SHOW.acts[actI].chain); CAST.setDepth(SHOW.acts[actI].depth != null ? SHOW.acts[actI].depth : .3); WATER = SHOW.acts[actI].water || null; applyStage(SHOW.acts[actI].stage); cloudsInit(SHOW.acts[actI].clouds); card(SHOW.acts[actI], true); setTimeout(nextAct, SHOW.acts[actI].secs * 1000); }
+});
+const cardEl = document.getElementById('card'), wait = ms => new Promise(r => setTimeout(r, ms));
+function card(A, out) {
+  document.getElementById('ct').textContent = A.title || ''; const hh = A.dayAt != null ? ` · ${String(Math.floor(A.dayAt * 24)).padStart(2, '0')}:${String(Math.floor(A.dayAt * 24 % 1 * 60)).padStart(2, '0')}` : '';
+  document.getElementById('cs').textContent = (A.sub || (FIELDS.find(f => f.id === A.field) || {}).name || '') + hh;
+  cardEl.style.display = 'flex'; cardEl.style.opacity = 1; if (out) setTimeout(() => { cardEl.style.opacity = 0; }, 2500);   // Pedro, 13 Dec: a title card takes 3 s in all (0.5 s fade out)
+}
+// Pedro, 13 Dec: shuffle the acts, and don't play similar experiments back to back. Every act plays once per round (a bag);
+// the next pick must be on another field and, for the dance / storm / swarm / stage acts, of another kind than the one before.
+let actBag = [];
+const actKind = A => A.stage ? 'stage' : (A.party || /danc/i.test(A.title || '')) ? 'dance' : (A.storm || /storm|whirl/i.test(A.title || '')) ? 'storm' : A.swarm ? 'swarm' : '';
+function nextActIndex(prev) {
+  const n = SHOW.acts.length; if (Q.get('shuffle') === '0' || n < 3) return (prev + 1) % n;
+  if (!actBag.length) actBag = [...Array(n).keys()].filter(i => i !== prev).sort(() => Math.random() - .5);
+  const P = SHOW.acts[prev], ok = i => { const A = SHOW.acts[i], k = actKind(A); return A.field !== P.field && (!k || k !== actKind(P)); };
+  const j = Math.max(0, actBag.findIndex(ok)); return actBag.splice(j, 1)[0];
+}
+async function nextAct() {
+  actI = nextActIndex(actI); const A = SHOW.acts[actI];
+  card(A, false); const cardT0 = performance.now(); await wait(500);
+  try {
+    const idx = await fetch('scene/fields/index.json', { cache: 'no-cache' }).then(r => r.json()), f = idx.find(e => e.id === A.field) || idx[0];
+    const s = await fetch('scene/fields/' + f.file).then(r => r.json()); if (A.camDef) s.presets.act = A.camDef;
+    FIELD = f; S = s; CAM = A.camDef ? 'act' : (A.cam || 'tour'); STORM = !!A.storm; RAINQ = A.rain === false ? 0 : A.rain != null ? +A.rain : (Q.has('rain') ? +Q.get('rain') : null); DAY = +A.day || 0; DAY0 = A.dayAt != null ? +A.dayAt : .3;
+    windManual = A.wind != null; wind = A.wind != null ? clamp(+A.wind, 0, S.wind.storm.max) : S.wind.default;
+    CAST.setInPlace(A.inPlace != null ? A.inPlace : .55); CAST.setParty(A.party, A.chain); CAST.setDepth(A.depth != null ? A.depth : .3); WATER = A.water || (Q.get('water') ? {} : null); applyStage(A.stage); cloudsInit(A.clouds); SWARM = A.swarm || +Q.get('swarm') || 1; buildScene(); bake(); petalsInit(); t0 = last = performance.now(); curName = null; blendFrom = null; lastCam = null; followX = 0;
+    noTint();
+  } catch (e) { console.error('show act', actI, e); showErr('act ' + actI + ': ' + (e.stack || e)); }
+  await wait(Math.max(0, 2500 - (performance.now() - cardT0))); cardEl.style.opacity = 0; setTimeout(nextAct, A.secs * 1000);   // 3 s card: 2.5 s up (the scene loads behind it), 0.5 s fade
+}
+// ---------- day cycle: ?day=SECS (one full day), ?dayAt=0..1 start (0 = midnight, .5 = noon) ----------
+let DAY = +Q.get('day') || 0, DAY0 = Q.has('dayAt') ? +Q.get('dayAt') : .3;
+const STARS = Array.from({ length: 160 }, (_, i) => [(Math.sin(i * 12.9898) * 43758.5453 % 1 + 1) % 1, (Math.sin(i * 78.233) * 12345.678 % 1 + 1) % 1, .5 + (i % 3) * .5]);
+// mixc accepts its own rgb() output too (nested mixes; hex-only parsing gave rgb(NaN) for the am/pm tints)
+function mixc(a, b, k) { const p = x => x[0] === '#' ? [1, 3, 5].map(i => parseInt(x.slice(i, i + 2), 16)) : x.match(/\d+/g).map(Number); const A = p(a), B = p(b); return `rgb(${A.map((v, i) => Math.round(v + (B[i] - v) * k)).join(',')})`; }
+function dayLight(t) {
+  if (!DAY) return null; const u = (DAY0 + t / DAY) % 1, e = -Math.cos(2 * Math.PI * u);            // sun elevation -1..1
+  const warm = clamp(1 - Math.abs(e) / .35, 0, 1), night = clamp(-e / .3, 0, 1);
+  const am = clamp(1 - Math.abs(u - .33) / .1, 0, 1), pm = clamp(1 - Math.abs(u - .64) / .1, 0, 1);
+  let tint = mixc(mixc(mixc('#ffffff', '#dfe8ff', am * .8), '#ffe9c8', pm * .8), '#ffb978', warm); if (night) tint = mixc(e > -.05 ? tint : '#ffc890', '#2c3a6e', night);
+  const hh = Math.floor(u * 24), mm = Math.floor((u * 24 % 1) * 60);
+  return { u, e, warm, night, am, pm, tint, clock: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}` };
+}
+function drawSun(c, L) {
+  const hy = c.horizon * H, x = W * (.08 + .84 * ((L.u + .75) % 1)), y = hy - L.e * H * .32;      // rises left at 06:00, sets right at 18:00
+  if (L.e > -.1) { const g = ctx.createRadialGradient(x, y, 0, x, y, H * .09); g.addColorStop(0, L.warm > .5 ? '#fff1c4' : '#fffbe8'); g.addColorStop(.25, L.warm > .5 ? '#ffb46acc' : '#fff6d0cc'); g.addColorStop(1, '#fff6d000'); ctx.fillStyle = g; ctx.fillRect(x - H * .1, y - H * .1, H * .2, H * .2); }
+  if (L.e < .1) { const mx = W * (.08 + .84 * ((L.u + .25) % 1)), my = hy + L.e * H * .32; ctx.fillStyle = '#f4f1e0'; ctx.beginPath(); ctx.arc(mx, my, H * .018, 0, 7); ctx.fill(); }
+}
+// Day tint: on screen it is a DOM overlay (mix-blend-mode multiply, composited by the GPU) plus a small star canvas, because a
+// full-screen 'multiply' fill on the 2D canvas cost the tablet ~8-10 fps. Recordings (?rec) keep the in-canvas path so the tint is in the file.
+const tintEl = document.getElementById('tint'), starCv = document.getElementById('stars'), sctx = starCv.getContext('2d'); let starsOn = false;
+function dayTint(L) {
+  if (Q.get('rec')) {
+    ctx.save(); ctx.globalCompositeOperation = 'multiply'; ctx.fillStyle = L.tint; ctx.fillRect(0, 0, W, H); ctx.restore();
+    if (L.night > .2) drawStars(ctx, L, W, H); return;
+  }
+  tintEl.style.display = 'block'; tintEl.style.background = L.tint;
+  if (L.night > .2) {
+    if (starCv.width !== innerWidth || starCv.height !== innerHeight) { starCv.width = innerWidth; starCv.height = innerHeight; }
+    sctx.clearRect(0, 0, starCv.width, starCv.height); drawStars(sctx, L, starCv.width, starCv.height); starsOn = true;
+  } else if (starsOn) { sctx.clearRect(0, 0, starCv.width, starCv.height); starsOn = false; }
+}
+function noTint() { if (tintEl.style.display !== 'none') tintEl.style.display = 'none'; if (starsOn) { sctx.clearRect(0, 0, starCv.width, starCv.height); starsOn = false; } }
+function drawStars(g, L, w, h) {
+  g.fillStyle = '#fff'; const hy = lastCam.horizon * h;
+  for (const [sx, sy, r] of STARS) { const y = sy * hy * .95; g.globalAlpha = (L.night - .2) * (.4 + .6 * Math.sin(sx * 99 + performance.now() / 700) ** 2); g.fillRect(sx * w, y, r, r); }
+  g.globalAlpha = 1;
+}
+// ---------- stress bench: ?bench=1[&scale=10|100] - adds walkers in steps every 5 s and tabulates fps on screen ----------
+const BENCH = !!Q.get('bench'), STEPS = [0, 8, 32, 128, 512, 2048, 8192]; let bStep = -1, bT = 0, bRows = [], bF0 = 0, bN0 = 0;
+function addWalkers(n) {
+  const cors = layers.filter(l => l.kind === 'corridor'), tmpl = cast;
+  for (let k = 0; k < n; k++) {
+    const L = cors[Math.floor(Math.random() * cors.length)], a0 = tmpl[k % tmpl.length], d = L.z - S.camera.z;
+    const a = { ...a0, corridor: L.c.i, dir: Math.random() < .5 ? 1 : -1, x: (Math.random() * 2 - 1) * (.9 * d + 4), f: Math.random() * 12, speedMul: .8 + Math.random() * .4 };
+    L.walkers.push(a);
+  }
+}
+function benchTick(t) {
+  const total = layers.reduce((a, l) => a + (l.walkers ? l.walkers.length : 0), 0);
+  if (t - bT > 5 || bStep < 0) {
+    if (bStep >= 0) { const f = (fc0() - bF0) / (t - bT); bRows.push([STEPS[bStep], total, Math.round(bDrawn / bFrames), f.toFixed(1)]); }
+    bStep++; bT = t; bF0 = fc0(); bDrawn = 0; bFrames = 0;
+    if (bStep < STEPS.length && !(bRows.length && +bRows[bRows.length - 1][3] < 10)) addWalkers(STEPS[bStep] - (STEPS[bStep - 1] || 0)); else bStep = 99;
+  }
+  bDrawn += drawn; bFrames++;
+  benchText = `stress x${SCALE}: ` + bRows.map(r => `${r[1]}w/${r[2]}c→${r[3]}`).join(' ') + (bStep === 99 ? ' done' : ' …');
+  window.LANES.bench = bRows;
+}
+let bDrawn = 0, bFrames = 0, FC = 0, benchText = ''; const fc0 = () => FC;
+// ---------- recorder: ?rec=secs&name=...  -> take_receiver on 127.0.0.1:8813 (mp4/webm + 3-frame sheet + manifest row) ----------
+async function sha(url) { const b = await (await fetch(url, { cache: 'no-store' })).arrayBuffer(), h = await crypto.subtle.digest('SHA-256', b); return [...new Uint8Array(h)].map(x => x.toString(16).padStart(2, '0')).join('').slice(0, 16); }
+async function record() {
+  const secs = +Q.get('rec'), name = Q.get('name'), RX = Q.get('rx') || 'http://127.0.0.1:8813';
+  const type = ['video/mp4;codecs=avc1.640028', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m));
+  const rec = new MediaRecorder(cv.captureStream(30), { mimeType: type, videoBitsPerSecond: 16e6 }), chunks = [], frames = [];
+  rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+  t0 = performance.now(); curName = null; blendFrom = null;                      // preset starts with the take
+  let n0 = 0, cnt = 0; const tick = () => { cnt++; if (rec.state === 'recording') requestAnimationFrame(tick); };
+  rec.start(1000); requestAnimationFrame(tick); const start = performance.now();
+  for (const f of [.2, .5, .8]) setTimeout(() => { const c = document.createElement('canvas'); c.width = W / 3; c.height = H / 3; c.getContext('2d').drawImage(cv, 0, 0, c.width, c.height); frames.push(c); }, secs * 1000 * f);
+  await new Promise(r => setTimeout(r, secs * 1000)); rec.stop(); await new Promise(r => rec.onstop = r);
+  const realFps = cnt / ((performance.now() - start) / 1000), ext = type.includes('mp4') ? 'mp4' : 'webm';
+  const sheet = document.createElement('canvas'); sheet.width = frames.reduce((a, c) => a + c.width, 0); sheet.height = frames[0].height;
+  frames.reduce((x, c) => (sheet.getContext('2d').drawImage(c, x, 0), x + c.width), 0);
+  const sheetBlob = await new Promise(r => sheet.toBlob(r, 'image/png')), put = (f, b) => fetch(`${RX}/put?file=${encodeURIComponent(f)}`, { method: 'POST', body: b }).then(r => r.ok);
+  const ok1 = await put(`${name}.${ext}`, new Blob(chunks, { type })), ok2 = await put(`${name}.sheet.png`, sheetBlob);
+  const row = { name, file: `${name}.${ext}`, sheet: `${name}.sheet.png`, module: 'plant', preset: CAM, wind: Q.get('gust') ? `gust ${S.wind.tour.calm}-${S.wind.tour.peak}-${S.wind.tour.calm}` : +wind.toFixed(2),
+    aspect: W > H ? '16:9' : '9:16', secs, fps: +realFps.toFixed(1), w: W, h: H, mime: type, scene: await sha(SCENE_FILE), field: FIELD && FIELD.id, cast: await sha('scene/cast.json'),
+    tufts: 'elite pool (browser localStorage improvplant.evo) else row seeds', spriteMaxScale: +Q.get('spr') || S.lod.spriteMaxScale,
+    recorded_at: new Date().toISOString(), by: 'Claude (S7 improvPlant Experiments), claude-opus-5-5' };
+  const ok3 = await fetch(`${RX}/append`, { method: 'POST', body: JSON.stringify(row) }).then(r => r.ok);
+  window.LANES.recDone = { ok: ok1 && ok2 && ok3, ...row };
+}
+</script></body></html>

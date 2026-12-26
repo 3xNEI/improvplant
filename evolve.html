@@ -1,0 +1,62 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no"><title>ImprovPlant evolution</title>
+<style>html,body{margin:0;height:100%;background:#171a14;overflow:hidden;touch-action:none}canvas{display:block;width:100vw;height:100vh}</style></head>
+<body><canvas id="cv"></canvas>
+<script src="catalog.js"></script><script src="spec/tufts.js"></script><script src="spec/verdicts.js"></script><script src="tuft.js"></script><script src="evolve.js"></script>
+<script>
+'use strict';
+// Continuous evolution on the TV: run a round (all species x families), show the funnel, then each species' survivors; repeat.
+// ?reset=1 clears learned ranges / elite pools; ?n= takes per species x family (default 24); ?warm=K runs K silent rounds first.
+const Q = new URLSearchParams(location.search), cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+let W, H, DPR; function resize() { DPR = Math.min(devicePixelRatio || 1, 2); W = cv.width = innerWidth * DPR; H = cv.height = innerHeight * DPR; } resize(); addEventListener('resize', resize);
+if (Q.get('reset')) EVO.reset();
+const N = +(Q.get('n') || 24), SECS = +(Q.get('secs') || 14), FAMS = Object.keys(TUFT.SPEC.families);
+let last = null, page = 0, born = 0;
+function next() {
+  page++; born = performance.now() / 1000;
+  if (page > TUFT.SPECIES.length) { page = 0; last = EVO.round(N); }
+}
+function text(s, x, y, size, col = '#e8e8dc', align = 'left', weight = '') { ctx.fillStyle = col; ctx.textAlign = align; ctx.font = `${weight} ${size * DPR}px ${weight ? 'Georgia' : 'system-ui'}`; ctx.fillText(s, x, y); }
+function funnel() {
+  const Hs = EVO.state.history, h = Hs[Hs.length - 1];
+  text(`ImprovPlant evolution — round ${Hs.length} (${h.total} tufts)`, W * .04, H * .1, 26, '#e8e8dc', 'left', '600');
+  text(`pass ${(h.pass * 100).toFixed(1)}% · mean rank ${h.meanRank} · bred ${(h.bredShare * 100).toFixed(0)}% · elite pool ${h.elite}`, W * .04, H * .16, 16);
+  text('planted-fault catch: ' + Object.entries(h.catchRate).map(([k, v]) => `${k} ${v}`).join(' · '), W * .04, H * .205, 14, '#e8e8dcaa');
+  // charts: pass rate and mean rank per round
+  const x0 = W * .06, x1 = W * .94, y0 = H * .9, y1 = H * .3, n = Hs.length;
+  ctx.strokeStyle = '#ffffff22'; ctx.lineWidth = DPR; for (let i = 0; i <= 4; i++) { const y = y0 + (y1 - y0) * i / 4; ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1, y); ctx.stroke(); }
+  const series = [['pass rate', h => h.pass, 0.5, 1, '#9fd36b'], ['mean rank', h => h.meanRank, 80, 110, '#f2c84b'], ['elite (÷1200)', h => h.elite / 1200, 0, 1, '#8fb8ff']];
+  series.forEach(([name, f, lo, hi, col], si) => {
+    ctx.strokeStyle = col; ctx.lineWidth = 3 * DPR; ctx.beginPath();
+    Hs.forEach((r, i) => { const x = x0 + (x1 - x0) * (n === 1 ? .5 : i / (n - 1)), y = y0 + (y1 - y0) * Math.max(0, Math.min(1, (f(r) - lo) / (hi - lo))); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); ctx.fillStyle = col; ctx.fillRect(x - 3 * DPR, y - 3 * DPR, 6 * DPR, 6 * DPR); });
+    ctx.stroke(); text(name, x1, y1 - 10 * DPR - si * 18 * DPR, 13, col, 'right');
+  });
+  text('rounds →', x1, y0 + 22 * DPR, 12, '#e8e8dc88', 'right');
+}
+function survivors(sp, now, t) {
+  const cw = W / FAMS.length, rows = 5, top = 60 * DPR, ch = (H - top) / rows, s = ch * .95 / 2400;
+  text(`${sp} — round ${EVO.state.history.length} survivors (3 best, 2 most different)`, W * .02, 28 * DPR, 20, '#e8e8dc', 'left', '600');
+  FAMS.forEach((fam, c) => {
+    const st = last.stats[sp + '/' + fam];
+    text(`${fam} · pass ${(st.passRate * 100) | 0}% · bred ${st.bred}`, cw * (c + .5), 50 * DPR, 11, '#e8e8dc99', 'center');
+    (last.top[sp + '/' + fam] || []).forEach((q, r) => {
+      const a = Math.min(1, Math.max(0, (t - c * .12 - r * .08) / .8)); if (!a) return;
+      TUFT.draw(ctx, q.t, cw * (c + .5), top + ch * (r + 1) - ch * .04, s, now, 1, a, Math.min(.4, s * 1.2));
+      if (q.P.bred) { ctx.fillStyle = '#8fb8ff'; ctx.beginPath(); ctx.arc(cw * (c + .08), top + ch * (r + 1) - ch * .1, 4 * DPR, 0, 7); ctx.fill(); }
+    });
+  });
+}
+function frame() {
+  const now = performance.now() / 1000, t = now - born;
+  ctx.fillStyle = '#171a14'; ctx.fillRect(0, 0, W, H);
+  if (page === 0) funnel(); else survivors(TUFT.SPECIES[page - 1], now, t);
+  if (!Q.get('hold') && t > SECS) next();
+  requestAnimationFrame(frame);
+}
+addEventListener('click', () => { if (!document.fullscreenElement) { document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {}); return; } next(); });
+window.EVOVIEW = { next, get last() { return last; } };
+TUFT.load().then(() => {
+  for (let i = 0; i < +(Q.get('warm') || 0); i++) EVO.round(N);
+  last = EVO.round(N); born = performance.now() / 1000; frame();
+});
+</script></body></html>

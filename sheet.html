@@ -1,0 +1,15 @@
+<!doctype html><meta charset=utf-8><title>layers</title>
+<style>body{margin:0;background:#888;font:11px sans-serif}
+h2{margin:4px}.g{display:flex;flex-wrap:wrap}
+.c{width:150px;height:200px;margin:2px;position:relative;background:repeating-conic-gradient(#aaa 0 25%,#ccc 0 50%) 0 0/16px 16px}
+.c img{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain}
+.c span{position:absolute;left:2px;top:2px;background:#fffc;padding:1px 3px}</style>
+<div id=o></div>
+<script>
+fetch('art/manifest.json').then(r=>r.json()).then(m=>{
+ const want=new URLSearchParams(location.search).get('p');
+ for(const p of m.plants){ if(want&&!p.id.includes(want))continue;
+  o.insertAdjacentHTML('beforeend',`<h2>${p.id}</h2>`);const g=document.createElement('div');g.className='g';o.append(g);
+  for(const L of p.layers) g.insertAdjacentHTML('beforeend',`<div class=c><img src="art/${L.file}"><span>${L.z+1} ${L.w}x${L.h}</span></div>`);
+ }});
+</script>
